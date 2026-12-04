@@ -331,6 +331,11 @@ const (
 	ResolveTypeTrust            = "trust"
 	ResolveTypeEndpoint         = "endpoint"
 	ResolveTypeOpenIDFederation = "openid_federation"
+	// ResolveTypeMLSKeyPackages is the in-band KeyPackage publication
+	// mechanism (WMP MLS 2.3, spec #59): a participant MAY publish MLS
+	// KeyPackages through the generic metadata resolution mechanism
+	// (WMP Core 5.8), with the participant's identifier as the uri.
+	ResolveTypeMLSKeyPackages = "mls_key_packages"
 )
 
 // --- Flow Cancel ---

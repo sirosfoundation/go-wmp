@@ -9,6 +9,7 @@ package mls
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 )
@@ -142,6 +143,31 @@ type KeyPackage struct {
 // KeyPackagesResponse is the response from /.well-known/mls-key-packages.
 type KeyPackagesResponse struct {
 	KeyPackages []KeyPackage `json:"key_packages"`
+}
+
+// NewKeyPackagesResolveResult builds the wmp.resolve result for the
+// mls_key_packages resolution type (WMP MLS 2.3): a participant MAY publish
+// KeyPackages in-band, through the generic metadata resolution mechanism
+// (WMP Core 5.8), with resolution type mls_key_packages and the
+// participant's identifier as the uri. The metadata carries the same
+// key_packages array as the well-known endpoint. Resolution is session-scoped
+// and single-use: the caller MUST pass a fresh, previously-unpublished
+// package per request — MLS KeyPackages are single-use (RFC 9420 5.3), and a
+// package consumed by one group creation or add MUST NOT be handed out again.
+func NewKeyPackagesResolveResult(sessionID, uri string, keyPackages []KeyPackage) (*wmp.ResolveResult, error) {
+	if len(keyPackages) == 0 {
+		return nil, fmt.Errorf("mls: no key packages to resolve for %q", uri)
+	}
+	metadata, err := json.Marshal(KeyPackagesResponse{KeyPackages: keyPackages})
+	if err != nil {
+		return nil, fmt.Errorf("mls: marshal key packages: %w", err)
+	}
+	return &wmp.ResolveResult{
+		WMP:      wmp.Metadata{Version: wmp.Version, SessionID: sessionID},
+		Type:     wmp.ResolveTypeMLSKeyPackages,
+		URI:      uri,
+		Metadata: metadata,
+	}, nil
 }
 
 // EncryptedEnvelope represents an MLS-encrypted message carried in the
