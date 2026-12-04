@@ -23,6 +23,9 @@ const (
 	ErrPolicyUnsupported          = -31018
 	ErrPlaintextHashMismatch      = -31019
 	ErrIssuerNotEntitled          = -31020
+	// ErrGroupNotFound is -31022: the MLS group named by group_id is unknown
+	// to the relay, or the sender is not a member of it (WMP Core 3.8).
+	ErrGroupNotFound = -31022
 )
 
 // Standard JSON-RPC 2.0 error codes.
@@ -79,6 +82,8 @@ func ErrorMessage(code int) string {
 		return "Plaintext hash mismatch"
 	case ErrIssuerNotEntitled:
 		return "Issuer not entitled"
+	case ErrGroupNotFound:
+		return "Group not found"
 	case ErrParseError:
 		return "Parse error"
 	case ErrInvalidRequest:

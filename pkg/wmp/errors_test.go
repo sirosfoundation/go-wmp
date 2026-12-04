@@ -28,6 +28,7 @@ func TestErrorMessage(t *testing.T) {
 		{ErrPolicyUnsupported, "Policy unsupported"},
 		{ErrPlaintextHashMismatch, "Plaintext hash mismatch"},
 		{ErrIssuerNotEntitled, "Issuer not entitled"},
+		{ErrGroupNotFound, "Group not found"},
 		{ErrParseError, "Parse error"},
 		{ErrInvalidRequest, "Invalid Request"},
 		{ErrMethodNotFound, "Method not found"},
