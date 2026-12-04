@@ -168,6 +168,32 @@ func TestMethodSchemas(t *testing.T) {
 	}
 }
 
+func TestValidateMessageAckReason(t *testing.T) {
+	v, err := NewValidator()
+	if err != nil {
+		t.Fatalf("NewValidator() error: %v", err)
+	}
+
+	// A rejected ack with a reason (WMP Core 5.3, spec #62): the status
+	// enum admits "rejected" and the reason carries the event_reason fields.
+	valid := []byte(`{"jsonrpc":"2.0","method":"wmp.message.ack","params":{"wmp":{"version":"0.1","session_id":"ses-abc123"},"message_ids":["msg-1"],"status":"rejected","reason":{"code":"decryption_failed","text":"Recipient could not decrypt the message"}}}`)
+	if err := v.ValidateMethod("wmp.message.ack", valid); err != nil {
+		t.Errorf("rejected ack with reason rejected: %v", err)
+	}
+
+	// A reason without a code is not an event_reason object.
+	noCode := []byte(`{"jsonrpc":"2.0","method":"wmp.message.ack","params":{"wmp":{"version":"0.1"},"message_ids":["msg-1"],"status":"failed","reason":{"text":"no code"}}}`)
+	if err := v.ValidateMethod("wmp.message.ack", noCode); err == nil {
+		t.Error("reason without code must be refused")
+	}
+
+	// An unknown status is still refused.
+	badStatus := []byte(`{"jsonrpc":"2.0","method":"wmp.message.ack","params":{"wmp":{"version":"0.1"},"message_ids":["msg-1"],"status":"seen"}}`)
+	if err := v.ValidateMethod("wmp.message.ack", badStatus); err == nil {
+		t.Error("unknown status must be refused")
+	}
+}
+
 func TestValidateSessionCreateResponse(t *testing.T) {
 	v, err := NewValidator()
 	if err != nil {

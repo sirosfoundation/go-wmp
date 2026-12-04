@@ -20,7 +20,26 @@
         },
         "status": {
           "type": "string",
-          "enum": ["received", "read", "processed", "failed"]
+          "enum": ["received", "read", "processed", "failed", "rejected"]
+        },
+        "reason": {
+          "type": "object",
+          "description": "Carried on failed or rejected acknowledgments: an object with the fields of event_reason (WMP Evidence 4.2.1).",
+          "required": ["code"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "Machine-readable reason code."
+            },
+            "text": {
+              "type": "string",
+              "description": "Human-readable description."
+            },
+            "details": {
+              "type": "object",
+              "description": "Additional structured reason data."
+            }
+          }
         }
       }
     }

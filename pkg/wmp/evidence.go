@@ -53,6 +53,9 @@ const (
 	EventReasonTimeout                    = "timeout"
 	EventReasonSystemError                = "system_error"
 	EventReasonDelegationInvalid          = "delegation_invalid"
+	// EventReasonDecryptionFailed is delivery_failed with a recipient that
+	// could not decrypt the message (WMP Evidence 4.2.1, spec #62).
+	EventReasonDecryptionFailed = "decryption_failed"
 )
 
 // Consignment mode constants.

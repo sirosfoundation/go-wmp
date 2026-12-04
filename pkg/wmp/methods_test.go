@@ -1,6 +1,7 @@
 package wmp
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -132,6 +133,69 @@ func TestMessageDeliverParams_Encrypted(t *testing.T) {
 	}
 	if decoded.WMP.Epoch == nil || *decoded.WMP.Epoch != 3 {
 		t.Fatal("epoch should be 3")
+	}
+}
+
+func TestMessageAckParams_Reason(t *testing.T) {
+	params := MessageAckParams{
+		WMP:        Metadata{Version: Version, SessionID: "ses-abc123"},
+		MessageIDs: []string{"msg-550e8400"},
+		Status:     AckRejected,
+		Reason: &EvidenceEventReason{
+			Code:    EventReasonDecryptionFailed,
+			Text:    "Recipient could not decrypt the message",
+			Details: map[string]interface{}{"epoch": 2},
+		},
+	}
+
+	data, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if status := string(raw["status"]); status != `"rejected"` {
+		t.Fatalf("status: got %s", status)
+	}
+	var reason map[string]json.RawMessage
+	if err := json.Unmarshal(raw["reason"], &reason); err != nil {
+		t.Fatal(err)
+	}
+	if code := string(reason["code"]); code != `"decryption_failed"` {
+		t.Fatalf("reason.code: got %s", code)
+	}
+
+	var decoded MessageAckParams
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Status != AckRejected {
+		t.Fatalf("status: got %q", decoded.Status)
+	}
+	if decoded.Reason == nil {
+		t.Fatal("reason not decoded")
+	}
+	if decoded.Reason.Code != EventReasonDecryptionFailed || decoded.Reason.Text == "" {
+		t.Fatalf("reason: got %+v", decoded.Reason)
+	}
+}
+
+func TestMessageAckParams_ReasonOmitted(t *testing.T) {
+	params := MessageAckParams{
+		WMP:        Metadata{Version: Version, SessionID: "ses-abc123"},
+		MessageIDs: []string{"msg-1"},
+		Status:     AckReceived,
+	}
+
+	data, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("reason")) {
+		t.Fatalf("reason must be omitted without a value: %s", data)
 	}
 }
 

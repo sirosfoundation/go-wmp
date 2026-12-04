@@ -36,6 +36,9 @@ type SessionCreateParams struct {
 	TTL                 int          `json:"ttl,omitempty"`
 	Auth                *AuthObject  `json:"auth,omitempty"`
 	InvitationNonce     string       `json:"invitation_nonce,omitempty"`
+	// Nonce is the optional mutual-authentication nonce the responder signs
+	// in its auth in the session create result (WMP Core 4.4.5).
+	Nonce string `json:"nonce,omitempty"`
 }
 
 // SessionCreateResult is the result for wmp.session.create.
@@ -45,6 +48,12 @@ type SessionCreateResult struct {
 	Security        SecurityMode `json:"security"`
 	Challenge       string       `json:"challenge,omitempty"`
 	ResumptionToken string       `json:"resumption_token,omitempty"`
+	// Auth is the responder's own auth object for mutual authentication
+	// (WMP Core 4.4.5). When the initiator sent a nonce, its signature is
+	// the 4.4.3 object with the nonce as challenge, the responder's
+	// identifier as sender and this result's wmp.timestamp as timestamp —
+	// see ResponderAuthPayload.
+	Auth *AuthObject `json:"auth,omitempty"`
 }
 
 // MarshalJSON always emits "capabilities" (as {} when nothing was negotiated):
@@ -117,6 +126,9 @@ type MessageAckParams struct {
 	WMP        Metadata `json:"wmp"`
 	MessageIDs []string `json:"message_ids"`
 	Status     string   `json:"status"`
+	// Reason MAY be carried when Status is failed or rejected: an object
+	// with the fields of event_reason (WMP Core 5.3, WMP Evidence 4.2.1).
+	Reason *EvidenceEventReason `json:"reason,omitempty"`
 }
 
 // Ack status constants.
@@ -125,6 +137,7 @@ const (
 	AckRead      = "read"
 	AckProcessed = "processed"
 	AckFailed    = "failed"
+	AckRejected  = "rejected"
 )
 
 // MessagePollParams are the params for wmp.message.poll.
@@ -318,6 +331,11 @@ const (
 	ResolveTypeTrust            = "trust"
 	ResolveTypeEndpoint         = "endpoint"
 	ResolveTypeOpenIDFederation = "openid_federation"
+	// ResolveTypeMLSKeyPackages is the in-band KeyPackage publication
+	// mechanism (WMP MLS 2.3, spec #59): a participant MAY publish MLS
+	// KeyPackages through the generic metadata resolution mechanism
+	// (WMP Core 5.8), with the participant's identifier as the uri.
+	ResolveTypeMLSKeyPackages = "mls_key_packages"
 )
 
 // --- Flow Cancel ---
