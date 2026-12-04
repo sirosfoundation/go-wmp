@@ -36,6 +36,9 @@ type SessionCreateParams struct {
 	TTL                 int          `json:"ttl,omitempty"`
 	Auth                *AuthObject  `json:"auth,omitempty"`
 	InvitationNonce     string       `json:"invitation_nonce,omitempty"`
+	// Nonce is the optional mutual-authentication nonce the responder signs
+	// in its auth in the session create result (WMP Core 4.4.5).
+	Nonce string `json:"nonce,omitempty"`
 }
 
 // SessionCreateResult is the result for wmp.session.create.
@@ -45,6 +48,12 @@ type SessionCreateResult struct {
 	Security        SecurityMode `json:"security"`
 	Challenge       string       `json:"challenge,omitempty"`
 	ResumptionToken string       `json:"resumption_token,omitempty"`
+	// Auth is the responder's own auth object for mutual authentication
+	// (WMP Core 4.4.5). When the initiator sent a nonce, its signature is
+	// the 4.4.3 object with the nonce as challenge, the responder's
+	// identifier as sender and this result's wmp.timestamp as timestamp —
+	// see ResponderAuthPayload.
+	Auth *AuthObject `json:"auth,omitempty"`
 }
 
 // MarshalJSON always emits "capabilities" (as {} when nothing was negotiated):
