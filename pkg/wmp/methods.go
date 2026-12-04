@@ -117,6 +117,9 @@ type MessageAckParams struct {
 	WMP        Metadata `json:"wmp"`
 	MessageIDs []string `json:"message_ids"`
 	Status     string   `json:"status"`
+	// Reason MAY be carried when Status is failed or rejected: an object
+	// with the fields of event_reason (WMP Core 5.3, WMP Evidence 4.2.1).
+	Reason *EvidenceEventReason `json:"reason,omitempty"`
 }
 
 // Ack status constants.
@@ -125,6 +128,7 @@ const (
 	AckRead      = "read"
 	AckProcessed = "processed"
 	AckFailed    = "failed"
+	AckRejected  = "rejected"
 )
 
 // MessagePollParams are the params for wmp.message.poll.
