@@ -12,6 +12,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -28,6 +29,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sirosfoundation/go-cryptoutil/ed448"
 )
 
 const (
@@ -43,12 +46,35 @@ const (
 	DefaultSkew = 30 * time.Second
 )
 
-// JWS algorithms of a proof.
+// JWS algorithms of a proof, from the algorithm registry of WMP Core
+// section 5.4a. Every identifier is fully specified — the identifier plus
+// the key parameters determine the cryptographic operations (RFC 9864
+// section 1) — except AlgEdDSA, which this package keeps for Ed25519 keys
+// only: the wire format proofs already carry, and the one legacy name the
+// registry still lists.
 const (
 	AlgES256 = "ES256"
 	AlgES384 = "ES384"
 	AlgES512 = "ES512"
+	// AlgEdDSA is the polymorphic JOSE name RFC 8037 section 3.1 gives
+	// both Edwards curves. WMP Core section 5.4a calls it legacy; this
+	// package maps only an Ed25519 key to it and never accepts it for an
+	// Ed448 key: the identifier alone would not say which curve signed,
+	// which is exactly what RFC 9864's fully-specified names exist to fix.
 	AlgEdDSA = "EdDSA"
+	// AlgEd448 is the fully-specified JOSE identifier of an Ed448 key
+	// (RFC 9864 section 4.1.1; WMP Core section 5.4a). The legacy form
+	// is "EdDSA" with "crv" "Ed448" (RFC 8037 section 2), which a proof
+	// header cannot express: it carries no "crv" member.
+	AlgEd448 = "Ed448"
+	// The ML-DSA identifiers of RFC 9964 section 8.1.4 (WMP Core
+	// section 5.4a). The alg names the parameter set (FIPS 204 Table 1):
+	// an ML-DSA-44 key signs no other algorithm, and the sizes follow the
+	// set — an ML-DSA-87 signature is 4,627 bytes, so nothing on this
+	// surface may assume a fixed signature size.
+	AlgMLDSA44 = "ML-DSA-44"
+	AlgMLDSA65 = "ML-DSA-65"
+	AlgMLDSA87 = "ML-DSA-87"
 )
 
 var b64 = base64.RawURLEncoding.Strict()
@@ -139,8 +165,9 @@ func appendJCSString(b []byte, s string) []byte {
 type Signer interface {
 	// Algorithm is the JWS "alg" of the signatures Sign makes.
 	Algorithm() string
-	// Sign returns the JWS signature over input (for ECDSA the fixed-width
-	// R||S form of RFC 7518 section 3.4).
+	// Sign returns the JWS signature over input: for ECDSA the fixed-width
+	// R||S form of RFC 7518 section 3.4, for every other algorithm the
+	// signature of the input itself (RFC 7515's JWS Signature).
 	Sign(input []byte) ([]byte, error)
 }
 
@@ -149,8 +176,11 @@ type keySigner struct {
 	key crypto.Signer
 }
 
-// NewSigner returns a Signer for an ECDSA (P-256, P-384, P-521) or Ed25519
-// key. The key may live in hardware: only crypto.Signer is used.
+// NewSigner returns a Signer for a key of the registry of WMP Core
+// section 5.4a that this package implements: an ECDSA key on P-256,
+// P-384 or P-521, an Ed25519 key, an Ed448 key (go-cryptoutil/ed448) or
+// an ML-DSA-44, ML-DSA-65 or ML-DSA-87 key (Go 1.27's crypto/mldsa).
+// The key may live in hardware: only crypto.Signer is used.
 func NewSigner(key crypto.Signer) (Signer, error) {
 	if key == nil {
 		return nil, errors.New("proof: nil key")
@@ -165,19 +195,33 @@ func NewSigner(key crypto.Signer) (Signer, error) {
 func (s keySigner) Algorithm() string { return s.alg }
 
 func (s keySigner) Sign(input []byte) ([]byte, error) {
-	if s.alg == AlgEdDSA {
-		return s.key.Sign(rand.Reader, input, crypto.Hash(0))
+	switch s.alg {
+	case AlgES256, AlgES384, AlgES512:
+		h, size := ecParams(s.alg)
+		hh := h.New()
+		hh.Write(input)
+		der, err := s.key.Sign(rand.Reader, hh.Sum(nil), h)
+		if err != nil {
+			return nil, err
+		}
+		return derToRaw(der, size)
 	}
-	h, size := ecParams(s.alg)
-	hh := h.New()
-	hh.Write(input)
-	der, err := s.key.Sign(rand.Reader, hh.Sum(nil), h)
-	if err != nil {
-		return nil, err
-	}
-	return derToRaw(der, size)
+	// Every other algorithm signs the input itself, and nothing may ask
+	// for a prehashed or contextual variant: RFC 8037 section 3.1.1 signs
+	// the JWS signing input as the message with pure EdDSA, and RFC 9964
+	// section 5 requires the ML-DSA ctx parameter to be the empty string.
+	// crypto.Hash(0) selects exactly that form on every signer this
+	// package knows — the zero hash means "sign the message itself" to
+	// Ed25519, to go-cryptoutil/ed448 (which refuses any other opts) and
+	// to ML-DSA (whose Sign takes the empty context for it).
+	return s.key.Sign(rand.Reader, input, crypto.Hash(0))
 }
 
+// algorithmFor returns the JWS algorithm the registry of WMP Core
+// section 5.4a gives pub. One key fits exactly one algorithm, so the
+// proof header's "alg" and the key must agree; an identifier the key does
+// not fit is refused, never fallen back from (section 5.4a: "it MUST
+// refuse what it does not support, MUST NOT silently fall back").
 func algorithmFor(pub crypto.PublicKey) (string, error) {
 	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
@@ -192,8 +236,31 @@ func algorithmFor(pub crypto.PublicKey) (string, error) {
 		return "", errors.New("proof: unsupported curve")
 	case ed25519.PublicKey:
 		return AlgEdDSA, nil
+	case ed448.PublicKey:
+		return AlgEd448, nil
+	case *mldsa.PublicKey:
+		return mldsaAlgorithm(k)
 	}
 	return "", fmt.Errorf("proof: unsupported key type %T", pub)
+}
+
+// mldsaAlgorithm names the parameter set of an ML-DSA key. RFC 9964
+// section 3 requires an AKP key's "alg" to name it, and the identifier
+// alone carries the set (FIPS 204): an ML-DSA-44 key signs no other
+// algorithm.
+func mldsaAlgorithm(pub *mldsa.PublicKey) (string, error) {
+	if pub == nil {
+		return "", errors.New("proof: nil ML-DSA key")
+	}
+	switch pub.Parameters() {
+	case mldsa.MLDSA44():
+		return AlgMLDSA44, nil
+	case mldsa.MLDSA65():
+		return AlgMLDSA65, nil
+	case mldsa.MLDSA87():
+		return AlgMLDSA87, nil
+	}
+	return "", errors.New("proof: unknown ML-DSA parameter set")
 }
 
 // ecParams returns the hash and the coordinate size of an ECDSA algorithm.

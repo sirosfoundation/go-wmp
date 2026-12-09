@@ -127,8 +127,11 @@ type Verifier struct {
 	KeyUsages []x509.ExtKeyUsage
 	// ResolveKey returns the public key of a "kid".
 	ResolveKey func(kid string) (crypto.PublicKey, error)
-	// Algorithms are the accepted JWS algorithms. Default: ES256, ES384,
-	// ES512 and EdDSA.
+	// Algorithms are the accepted JWS algorithms, from the registry of
+	// WMP Core section 5.4a (the header's "alg" is drawn from it). The
+	// default is proof.DefaultAlgorithms: everything the proof package —
+	// whose key handling this package shares through
+	// proof.VerifySignature — implements.
 	Algorithms []string
 	// Now is the time certificates are validated at. Default: time.Now.
 	Now func() time.Time
@@ -173,7 +176,7 @@ func (v *Verifier) Verify(signature string, content []byte) (*Signature, error) 
 func (v *Verifier) allows(alg string) bool {
 	algs := v.Algorithms
 	if algs == nil {
-		algs = []string{proof.AlgES256, proof.AlgES384, proof.AlgES512, proof.AlgEdDSA}
+		algs = proof.DefaultAlgorithms
 	}
 	for _, a := range algs {
 		if a == alg {

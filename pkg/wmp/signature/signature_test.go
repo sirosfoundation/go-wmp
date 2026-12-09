@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirosfoundation/go-cryptoutil/ed448"
 	"github.com/sirosfoundation/go-wmp/pkg/wmp/proof"
 )
 
@@ -338,4 +340,58 @@ func TestVerifyAcceptsAnEscapedCriticalName(t *testing.T) {
 	if _, err := v.Verify(protected+".."+base64.RawURLEncoding.EncodeToString(sig), []byte(content)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestRoundTripNewRegistryKeys pins that the section 5.4 content
+// signature — whose "alg" is drawn from the same registry of WMP Core
+// section 5.4a as a proof's — carries the Ed448 and ML-DSA keys through
+// proof's shared key handling, with the default allowlist now containing
+// their identifiers.
+func TestRoundTripNewRegistryKeys(t *testing.T) {
+	edPub, edPriv, err := ed448.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		signer proof.Signer
+		alg    string
+		key    crypto.PublicKey
+	}{
+		"Ed448":     {mustSigner(t, edPriv), proof.AlgEd448, edPub},
+		"ML-DSA-65": {mustSigner(t, mldsaPriv), proof.AlgMLDSA65, mldsaPriv.Public()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kid := "did:web:sender.example.com#" + strings.ToLower(name)
+			sig, err := Sign([]byte(content), tc.signer, Options{KeyID: kid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolve := func(k string) (crypto.PublicKey, error) {
+				if k == kid {
+					return tc.key, nil
+				}
+				return nil, errors.New("unknown")
+			}
+			got, err := (&Verifier{ResolveKey: resolve}).Verify(sig, []byte(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Algorithm != tc.alg || got.KeyID != kid {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}
+
+func mustSigner(t *testing.T, key crypto.Signer) proof.Signer {
+	t.Helper()
+	signer, err := proof.NewSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
 }

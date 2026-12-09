@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/asn1"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sirosfoundation/go-cryptoutil/ed448"
 )
 
 // ErrInvalid is wrapped by every error Verify returns for a proof that does
@@ -70,8 +73,10 @@ type Verifier struct {
 	// ResolveKey returns the public key of a "kid" (a DID Document key id).
 	// A proof with a kid is refused when ResolveKey is nil.
 	ResolveKey func(kid string) (crypto.PublicKey, error)
-	// Algorithms are the accepted JWS algorithms. Default: ES256, ES384,
-	// ES512 and EdDSA.
+	// Algorithms are the accepted JWS algorithms, from the registry of
+	// WMP Core section 5.4a. Default: DefaultAlgorithms, everything this
+	// package implements. Set it to narrow what a deployment accepts; an
+	// identifier that is not in it fails closed (section 5.4a).
 	Algorithms []string
 	// Skew is the clock-skew tolerance on "iat". Default DefaultSkew.
 	Skew time.Duration
@@ -224,10 +229,23 @@ func RequestURL(r *http.Request) string {
 	return scheme + "://" + r.Host + r.URL.EscapedPath()
 }
 
+// DefaultAlgorithms is what a Verifier accepts when its Algorithms is nil:
+// every identifier of the registry of WMP Core section 5.4a this package
+// implements — the ECDSA NIST family, both Edwards curves and the three
+// ML-DSA parameter sets. Identifiers the registry lists but this package
+// does not implement (ES256K, the Brainpool and RSA families) fail closed
+// here, as section 5.4a requires of an implementation: "it MUST refuse
+// what it does not support, MUST NOT silently fall back".
+var DefaultAlgorithms = []string{
+	AlgES256, AlgES384, AlgES512,
+	AlgEdDSA, AlgEd448,
+	AlgMLDSA44, AlgMLDSA65, AlgMLDSA87,
+}
+
 func (v *Verifier) allows(alg string) bool {
 	algs := v.Algorithms
 	if algs == nil {
-		algs = []string{AlgES256, AlgES384, AlgES512, AlgEdDSA}
+		algs = DefaultAlgorithms
 	}
 	for _, a := range algs {
 		if a == alg {
@@ -416,6 +434,13 @@ func stringMember(members map[string]json.RawMessage, name string) (string, erro
 	return s, nil
 }
 
+// verifySignature checks a JWS signature over input. The algorithm must be
+// the one the key fits (algorithmFor), which binds alg to the key's type,
+// curve or parameter set — the Go form of the alg↔kty↔crv binding of
+// RFC 8037 section 3.1.2 and RFC 9964 sections 3 and 5. An ECDSA
+// signature is the fixed-width R||S form of RFC 7518 section 3.4; every
+// other algorithm signs the input itself. A signature that does not
+// verify is an ErrInvalid.
 func verifySignature(alg string, key crypto.PublicKey, input, sig []byte) error {
 	want, err := algorithmFor(key)
 	if err != nil || want != alg {
@@ -424,6 +449,23 @@ func verifySignature(alg string, key crypto.PublicKey, input, sig []byte) error 
 	switch k := key.(type) {
 	case ed25519.PublicKey:
 		if !ed25519.Verify(k, input, sig) {
+			return invalid("signature")
+		}
+	case ed448.PublicKey:
+		// Pure Ed448 over the input, empty context (RFC 8037 section
+		// 3.1.2, whose verification takes the JWS signing input as the
+		// message). ed448.Verify also reports a signature of the wrong
+		// length instead of treating it as one that fails.
+		if err := ed448.Verify(k, input, sig); err != nil {
+			return invalid("signature")
+		}
+	case *mldsa.PublicKey:
+		// Pure ML-DSA, ctx the empty string (RFC 9964 section 5: "The
+		// ctx parameter MUST be the empty string"). The signature length
+		// is the parameter set's — 2,420, 3,309 or 4,627 bytes (FIPS 204
+		// Table 2) — so the check owns no fixed-size buffer, as the
+		// registry of WMP Core section 5.4a demands.
+		if err := mldsa.Verify(k, input, sig, nil); err != nil {
 			return invalid("signature")
 		}
 	case *ecdsa.PublicKey:
@@ -514,9 +556,10 @@ func (m *memoryReplay) Seen(key string, expires time.Time) bool {
 	return false
 }
 
-// VerifySignature checks a JWS signature over input: alg must be the
-// algorithm of key, and an ECDSA signature the fixed-width R||S form of
-// RFC 7518 section 3.4. A signature that does not verify is an ErrInvalid.
+// VerifySignature checks a JWS signature over input under the rules
+// verifySignature documents: alg must be the algorithm the key fits, and an
+// ECDSA signature the fixed-width R||S form of RFC 7518 section 3.4. A
+// signature that does not verify is an ErrInvalid.
 func VerifySignature(alg string, key crypto.PublicKey, input, sig []byte) error {
 	return verifySignature(alg, key, input, sig)
 }
