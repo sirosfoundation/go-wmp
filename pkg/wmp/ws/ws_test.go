@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 )
 
 func TestNewTransport(t *testing.T) {
@@ -207,5 +209,97 @@ func TestCheckSameOrigin(t *testing.T) {
 				t.Fatalf("checkSameOrigin(%q, %q) = %v, want %v", tt.origin, tt.host, got, tt.want)
 			}
 		})
+	}
+}
+
+// notifyOnCreate answers a session create and then notifies a delivery from
+// the server side, with no client request in flight.
+type notifyOnCreate struct {
+	wmp.BaseHandler
+	peer *wmp.Peer
+	body string
+}
+
+func (h *notifyOnCreate) SessionCreate(_ context.Context, p *wmp.SessionCreateParams) (*wmp.SessionCreateResult, error) {
+	res := &wmp.SessionCreateResult{
+		WMP:      wmp.Metadata{Version: wmp.Version, SessionID: "ses-wsnotify1"},
+		Security: p.Security,
+	}
+	go func() {
+		_ = h.peer.Notify(context.Background(), wmp.MethodMessageDeliver, wmp.MessageDeliverParams{
+			WMP:         wmp.Metadata{Version: wmp.Version, SessionID: "ses-wsnotify1"},
+			ContentType: "application/json",
+			Body:        json.RawMessage(h.body),
+		})
+	}()
+	return res, nil
+}
+
+// recordingHandler records the body of a delivery.
+type recordingHandler struct {
+	wmp.BaseHandler
+	delivered chan string
+}
+
+func (h *recordingHandler) MessageDeliver(_ context.Context, p *wmp.MessageDeliverParams) {
+	select {
+	case h.delivered <- string(p.Body):
+	default:
+	}
+}
+
+// The ws binding is persistent and bidirectional (wmp-transport section 1:
+// all transports carry the same messages): a server peer's notifications —
+// here a wmp.message.deliver emitted after a create, with no client request
+// in flight — reach the client's handler over the same socket as the reply,
+// as text frames, not only the replies to the client's own requests. This is
+// the go-wmp answer to the wallet-core #235 shape: pins it so the binding
+// cannot silently regress to replies-only.
+func TestServerInitiatedNotifications(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const body = `{"text":"hello from the server"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr, err := Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		h := &notifyOnCreate{body: body}
+		p := wmp.NewPeer(tr, h)
+		h.peer = p
+		go func() { _ = p.Serve(ctx) }()
+	}))
+	defer srv.Close()
+
+	client := &recordingHandler{delivered: make(chan string, 1)}
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1)
+	tr, _, err := Dial(ctx, wsURL, nil, true)
+	if err != nil {
+		t.Fatalf("Dial error: %v", err)
+	}
+	defer tr.Close()
+	peer := wmp.NewPeer(tr, client)
+	go func() { _ = peer.Serve(ctx) }()
+
+	var result wmp.SessionCreateResult
+	if err := peer.Call(ctx, wmp.MethodSessionCreate, wmp.SessionCreateParams{
+		WMP:      wmp.Metadata{Version: wmp.Version, Sender: "did:web:me.example.com"},
+		Security: wmp.SecurityMode{Mode: "tls"},
+		TTL:      3600,
+	}, &result); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if result.WMP.SessionID != "ses-wsnotify1" {
+		t.Fatalf("session_id %q", result.WMP.SessionID)
+	}
+
+	select {
+	case got := <-client.delivered:
+		if got != body {
+			t.Fatalf("delivered body %q, want %q", got, body)
+		}
+	case <-ctx.Done():
+		t.Fatal("the server's notification never arrived over the ws binding")
 	}
 }
