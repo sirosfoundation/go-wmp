@@ -20,7 +20,7 @@ func TestValidateMatchResult(t *testing.T) {
 		ok bool
 	}{
 		"satisfiable":                {`{"satisfiable":true}`, true},
-		"full":                       {`{"satisfiable":true,"satisfiable_query_ids":["pid","mdl"],"selection_handle":"` + goodHandle + `"}`, true},
+		"full":                       {`{"satisfiable":true,"satisfiable_query_ids":["pid","mdl"]}`, true},
 		"not satisfiable":            {`{"satisfiable":false,"code":"no_match"}`, true},
 		"insufficient":               {`{"satisfiable":false,"code":"insufficient","satisfiable_query_ids":["pid"]}`, true},
 		"error code":                 {`{"satisfiable":false,"code":"error"}`, true},
@@ -42,19 +42,18 @@ func TestValidateMatchResult(t *testing.T) {
 		"ids null":                   {`{"satisfiable":true,"satisfiable_query_ids":null}`, false},
 		"ids not strings":            {`{"satisfiable":true,"satisfiable_query_ids":[1]}`, false},
 		"ids null element":           {`{"satisfiable":true,"satisfiable_query_ids":[null]}`, false},
-		"handle too short":           {`{"satisfiable":true,"selection_handle":"abc"}`, false},
-		"handle padded":              {`{"satisfiable":true,"selection_handle":"` + goodHandle + `=="}`, false},
-		"handle bad alphabet":        {`{"satisfiable":true,"selection_handle":"Zm9yLXRoZS13YWxsZXQtb25se+"}`, false},
-		"handle impossible length":   {`{"satisfiable":true,"selection_handle":"` + goodHandle + `AAA"}`, false},
-		"handle trailing newline":    {`{"satisfiable":true,"selection_handle":"` + goodHandle + `\n"}`, false},
-		"handle null":                {`{"satisfiable":true,"selection_handle":null}`, false},
-		"handle number":              {`{"satisfiable":true,"selection_handle":5}`, false},
-		"not an object":              {`[]`, false},
-		"null":                       {`null`, false},
-		"empty":                      {``, false},
-		"trailing data":              {`{"satisfiable":true} {}`, false},
-		"trailing brace":             {`{"satisfiable":true}}`, false},
-		"trailing bracket":           {`{"satisfiable":true}]`, false},
+		// The selection_handle of earlier drafts is refused as an unknown
+		// member of the three-member closed set (Section 3.3.2 after
+		// spec #102), whatever form it arrives in.
+		"removed selection_handle":    {`{"satisfiable":true,"selection_handle":"` + goodHandle + `"}`, false},
+		"removed handle not a string": {`{"satisfiable":true,"selection_handle":5}`, false},
+		"removed handle null":         {`{"satisfiable":true,"selection_handle":null}`, false},
+		"not an object":               {`[]`, false},
+		"null":                        {`null`, false},
+		"empty":                       {``, false},
+		"trailing data":               {`{"satisfiable":true} {}`, false},
+		"trailing brace":              {`{"satisfiable":true}}`, false},
+		"trailing bracket":            {`{"satisfiable":true}]`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := ValidateMatchResult(json.RawMessage(tc.in), ids)
@@ -258,7 +257,7 @@ func TestRequestMatchRoundTripAndRefusal(t *testing.T) {
 		})
 	}
 	w := newWalletSide()
-	good := `{"satisfiable":true,"satisfiable_query_ids":["pid"],"selection_handle":"` + goodHandle + `"}`
+	good := `{"satisfiable":true,"satisfiable_query_ids":["pid"]}`
 	w.answer = func(p *wmp.FlowStartParams) { w.complete(p, good) }
 	if o := run(w); o.err != nil || string(o.res) != good {
 		t.Fatalf("outcome = %+v", o)
@@ -402,14 +401,15 @@ func TestRequestMatchRefusesASessionThatIsNotTheFlows(t *testing.T) {
 	}
 }
 
-// The whole exchange of Sections 3.3 and 3.2.3.1 to 3.2.5: the wallet's match
-// result carries a handle, the user's select_credentials hands it back, and the
-// orchestrator carries it, unchanged, in the sign request with the consented
-// query ids and nothing else.
+// The whole exchange of Sections 3.3 and 3.2.3.1 to 3.2.5 after spec #102:
+// the match result names the satisfiable queries and nothing else, the
+// user's select_credentials names the consented query ids and nothing else,
+// and the sign request that follows carries no selection at all — the
+// wallet answers from the record it keyed on the flow id.
 func TestMatchSelectSignRoundTrip(t *testing.T) {
 	dcql := json.RawMessage(`{"credentials":[{"id":"pid"},{"id":"mdl"}]}`)
 	w := newWalletSide()
-	matchResult := `{"satisfiable":true,"satisfiable_query_ids":["pid","mdl"],"selection_handle":"` + goodHandle + `"}`
+	matchResult := `{"satisfiable":true,"satisfiable_query_ids":["pid","mdl"]}`
 	w.answer = func(p *wmp.FlowStartParams) {
 		if p.FlowType == FlowTypeMatch {
 			w.complete(p, matchResult)
@@ -426,19 +426,18 @@ func TestMatchSelectSignRoundTrip(t *testing.T) {
 		if err := json.Unmarshal(res, &m); err != nil {
 			return outcome{err: err}
 		}
-		// The wallet's select_credentials, as it arrives on the wire.
-		action := json.RawMessage(`{"consent":true,"selections":[{"query_id":"pid","selection_handle":"` + m.SelectionHandle + `"}]}`)
+		// The wallet's select_credentials, as it arrives on the wire: one
+		// {query_id} per consented query, no handle anywhere.
+		action := json.RawMessage(`{"consent":true,"selections":[{"query_id":"pid"}]}`)
 		sel, err := ParseSelectCredentials(action)
 		if err != nil {
 			return outcome{err: err}
 		}
-		if err := sel.Check([]string{"pid", "mdl"}, m.SelectionHandle); err != nil {
+		if err := sel.Check([]string{"pid", "mdl"}); err != nil {
 			return outcome{err: err}
 		}
-		refs, handle := sel.SignInclusion()
 		r, err := RequestSign(ctx, fc, SignSubFlowParams{
 			Action: "sign_presentation", Nonce: "n", Audience: "https://v",
-			CredentialsToInclude: refs, SelectionHandle: handle,
 		}, 2*time.Second)
 		return outcome{r, err}
 	})
@@ -452,10 +451,10 @@ func TestMatchSelectSignRoundTrip(t *testing.T) {
 	}
 	var sent map[string]json.RawMessage
 	_ = json.Unmarshal(sign.Params, &sent)
-	if string(sent["selection_handle"]) != `"`+goodHandle+`"` {
-		t.Errorf("selection_handle = %s, want the match result's, unchanged", sent["selection_handle"])
+	if sent["selection_handle"] != nil {
+		t.Errorf("selection_handle = %s, want none (spec #102 removed it)", sent["selection_handle"])
 	}
-	if string(sent["credentials_to_include"]) != `[{"credential_query_id":"pid"}]` {
-		t.Errorf("credentials_to_include = %s", sent["credentials_to_include"])
+	if sent["credentials_to_include"] != nil {
+		t.Errorf("credentials_to_include = %s, want none (spec #102 removed it)", sent["credentials_to_include"])
 	}
 }

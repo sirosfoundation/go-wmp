@@ -2,7 +2,6 @@ package openid4x
 
 import (
 	"encoding/json"
-	"reflect"
 	"testing"
 )
 
@@ -64,20 +63,19 @@ func TestSignSubFlowParams_ClientAuthWireNames(t *testing.T) {
 	}
 }
 
-// TestSignSubFlowParams_VerifierSessionAndCredentials pins the JSON names of
-// VerifierSessionID and CredentialsToInclude the same way, for the same
-// reason: go-wallet-backend's engine already has both (SignRequestParams'
-// VerifierSessionID and CredentialsToInclude, the latter shaped exactly
-// like CredentialSelection), so an adapter copying them through must
-// produce the same wire format the native WebSocket transport already
-// sends.
+// TestSignSubFlowParams_VerifierSession pins the JSON name of
+// VerifierSessionID the same way, for the same reason: go-wallet-backend's
+// engine already has it (SignRequestParams' VerifierSessionID), so an
+// adapter copying it through must produce the same wire format the native
+// WebSocket transport already sends. The selection members spec #102
+// removed — credentials_to_include and selection_handle — stay gone: the
+// type has no fields for them, so nothing an adapter does can put them on
+// the wire.
 func TestSignSubFlowParams_VerifierSessionAndCredentials(t *testing.T) {
 	in := SignSubFlowParams{
-		Action:               "sign_presentation",
-		Audience:             "https://verifier.example.com",
-		VerifierSessionID:    "vs-1",
-		CredentialsToInclude: []CredentialQueryRef{{CredentialQueryID: "q1"}},
-		SelectionHandle:      "Zm9yLXRoZS13YWxsZXQtb25seQ",
+		Action:            "sign_presentation",
+		Audience:          "https://verifier.example.com",
+		VerifierSessionID: "vs-1",
 	}
 	data, err := json.Marshal(in)
 	if err != nil {
@@ -90,16 +88,12 @@ func TestSignSubFlowParams_VerifierSessionAndCredentials(t *testing.T) {
 	if got, _ := wire["verifier_session_id"].(string); got != "vs-1" {
 		t.Errorf("verifier_session_id = %q, want %q", got, "vs-1")
 	}
-	if got, _ := wire["selection_handle"].(string); got != in.SelectionHandle {
-		t.Errorf("selection_handle = %q, want %q", got, in.SelectionHandle)
-	}
-	refs, _ := wire["credentials_to_include"].([]any)
-	if len(refs) != 1 {
-		t.Fatalf("credentials_to_include = %v", wire["credentials_to_include"])
-	}
-	// An entry is the query id and nothing else: no credential id, no claims.
-	if ref, _ := refs[0].(map[string]any); len(ref) != 1 || ref["credential_query_id"] != "q1" {
-		t.Errorf("credentials_to_include[0] = %v", refs[0])
+	// A sign_presentation carries no selection (Section 3.2.5 after
+	// spec #102): neither member can appear.
+	for _, k := range []string{"credentials_to_include", "selection_handle"} {
+		if _, present := wire[k]; present {
+			t.Errorf("unexpected %s on a sign_presentation request", k)
+		}
 	}
 
 	var out SignSubFlowParams
@@ -108,9 +102,6 @@ func TestSignSubFlowParams_VerifierSessionAndCredentials(t *testing.T) {
 	}
 	if out.VerifierSessionID != in.VerifierSessionID {
 		t.Errorf("VerifierSessionID round trip: got %q, want %q", out.VerifierSessionID, in.VerifierSessionID)
-	}
-	if !reflect.DeepEqual(out.CredentialsToInclude, in.CredentialsToInclude) {
-		t.Errorf("CredentialsToInclude round trip mismatch: %+v != %+v", out.CredentialsToInclude, in.CredentialsToInclude)
 	}
 
 	// Absent for a plain generate_proof (OID4VCI) request.
