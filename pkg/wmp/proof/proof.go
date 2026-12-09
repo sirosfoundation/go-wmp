@@ -35,6 +35,10 @@ const (
 	Type = "wmp-proof+jwt"
 	// Scheme is the Authorization scheme a proof is sent under.
 	Scheme = "DPoP"
+	// ProofHeader is the HTTP header that carries the proof in the RFC 9449
+	// form (section 4.1): the proof in this header, the access token it is
+	// presented with in Authorization under Scheme.
+	ProofHeader = "DPoP"
 	// DefaultSkew is the default clock-skew tolerance (WMP Core section 8.5.1).
 	DefaultSkew = 30 * time.Second
 )
@@ -310,6 +314,26 @@ func (c *Creator) Authorize(r *http.Request, sessionID string) error {
 	return nil
 }
 
+// AuthorizeWithToken sets the headers of r to the RFC 9449 form for a request
+// that also carries the access token token (section 7.1): the proof in the
+// DPoP header, the token in Authorization under the DPoP scheme, and the
+// proof's "ath" the hash of the token (section 4.3 step 12). sessionID is
+// empty only for a wmp.session.create. A request to a resource server that
+// knows the sender-constrained token uses this form; the WMP profile's own
+// form (proof alone in Authorization) is Authorize.
+func (c *Creator) AuthorizeWithToken(r *http.Request, sessionID, token string) error {
+	if token == "" {
+		return errors.New("proof: no access token")
+	}
+	p, err := c.Proof(Request{Method: r.Method, URL: r.URL.String(), SessionID: sessionID, AccessToken: token})
+	if err != nil {
+		return err
+	}
+	r.Header.Set(ProofHeader, p)
+	r.Header.Set("Authorization", Scheme+" "+token)
+	return nil
+}
+
 func tokenHash(token string) string {
 	if token == "" {
 		return ""
@@ -341,6 +365,28 @@ func FromHeader(authorization string) (proof string, ok bool) {
 	}
 	rest = strings.TrimSpace(rest)
 	return rest, rest != ""
+}
+
+// FromRequest returns the proof of an HTTP request and the access token it is
+// presented with, when there is one. Two wire forms carry a proof:
+//
+//   - the WMP form (WMP Core section 4.4.8): the proof alone in
+//     "Authorization: DPoP <proof>"; there is no token;
+//   - the RFC 9449 form (section 7.1): the proof in the DPoP header and the
+//     access token in "Authorization: DPoP <token>". This is what a standard
+//     RFC 9449 client sends to a protected resource.
+//
+// A DPoP header takes precedence: its value is the proof, and the token, when
+// the request carries one, is the Authorization value under the DPoP scheme
+// (a request with no Authorization — a token-endpoint request — carries the
+// proof alone). ok is false only when the request carries no proof at all.
+func FromRequest(r *http.Request) (compact, token string, ok bool) {
+	if dpop := strings.TrimSpace(r.Header.Get(ProofHeader)); dpop != "" {
+		token, _ = FromHeader(r.Header.Get("Authorization"))
+		return dpop, token, true
+	}
+	compact, ok = FromHeader(r.Header.Get("Authorization"))
+	return compact, "", ok
 }
 
 func bigFromBytes(b []byte) *big.Int { return new(big.Int).SetBytes(b) }

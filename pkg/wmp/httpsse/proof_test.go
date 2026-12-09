@@ -6,13 +6,17 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,6 +263,98 @@ func TestProofConfigWithoutVerifierFailsClosed(t *testing.T) {
 	id, _ := f.create("Bearer " + alice)
 	if r := f.post(f.proofFor(pki.wallet(t, alice), "POST", "", id), nil, pingBody(id)); r.Status != http.StatusUnauthorized {
 		t.Fatalf("%d", r.Status)
+	}
+}
+
+// The RFC 9449 form on the secured server (WMP Core 4.4.8's "when a bearer
+// token is also present"): the proof in the DPoP header, the access token in
+// Authorization, and the proof's "ath" the hash of the token (RFC 9449
+// section 4.3 step 12). The Principal callback sees the token.
+func TestProofWithAccessToken(t *testing.T) {
+	pki := newProofPKI(t)
+	const alice = "https://alice.example.com"
+	var tokenSeen string
+	f := newSecuredFixture(t, func(cfg *ServerConfig) {
+		cfg.Proof = &ProofConfig{
+			Verifier: &proof.Verifier{Roots: pki.roots, Replay: proof.NewMemoryReplayCache()},
+			Principal: func(p *proof.Proof) (wmp.Principal, error) {
+				tokenSeen = p.AccessToken
+				if len(p.Chain) == 0 || len(p.Chain[0].URIs) != 1 {
+					return wmp.Principal{}, errors.New("no identity")
+				}
+				return wmp.Principal{Subject: p.Chain[0].URIs[0].String()}, nil
+			},
+		}
+	})
+	wallet := pki.wallet(t, alice)
+	id, _ := f.create("Bearer " + alice)
+
+	const token = "Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"
+	p, err := wallet.Proof(proof.Request{Method: "POST", URL: f.ts.URL, SessionID: id, AccessToken: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.post("DPoP "+token, map[string]string{"DPoP": p}, pingBody(id)); r.Status != http.StatusOK || rpcCode(r) != wmp.ErrMethodNotFound {
+		t.Fatalf("rfc 9449 form: %d %s", r.Status, r.Raw)
+	}
+	if tokenSeen != token {
+		t.Fatalf("the Principal callback saw the token %q", tokenSeen)
+	}
+	// A token the proof's ath does not name is refused (step 12).
+	if r := f.post("DPoP another-token", map[string]string{"DPoP": p}, pingBody(id)); r.Status != http.StatusUnauthorized {
+		t.Fatalf("wrong token: %d %s", r.Status, r.Raw)
+	}
+}
+
+// WithAccessToken makes the client send the RFC 9449 form: the proof in the
+// DPoP header, the access token in Authorization, and the proof's "ath" the
+// hash of the token.
+func TestClientTransportSendsTokenForm(t *testing.T) {
+	var gotAuth, gotDpop string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotDpop = r.Header.Get("DPoP")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"c1","result":{}}`))
+	}))
+	defer srv.Close()
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	signer, _ := proof.NewSigner(key)
+	tr, err := NewClientTransport(srv.URL,
+		WithInsecure(true),
+		WithProof(&proof.Creator{Signer: signer, KeyID: "did:key:z6MkTest#z6MkTest"}),
+		WithAccessToken(func(string) string { return "Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU" }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b, _ := json.Marshal(createBody("c1"))
+	if err := tr.WriteMessage(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"
+	if gotAuth != "DPoP "+token {
+		t.Fatalf("Authorization %q", gotAuth)
+	}
+	parts := strings.Split(gotDpop, ".")
+	if len(parts) != 3 {
+		t.Fatalf("DPoP header %q", gotDpop)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(token))
+	if claims["ath"] != base64.RawURLEncoding.EncodeToString(sum[:]) {
+		t.Fatalf("ath %v", claims["ath"])
 	}
 }
 
