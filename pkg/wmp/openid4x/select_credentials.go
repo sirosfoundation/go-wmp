@@ -11,11 +11,12 @@ import (
 const MaxQueryIDLen = 256
 
 // QuerySelection is one element of the selections of a select_credentials
-// action: the verifier's own query id and the opaque per-flow handle, and
-// nothing else. The orchestrator learns neither the credential nor the claims.
+// action: the verifier's own query id, and nothing else. The orchestrator
+// learns neither the credential nor the claims. The wallet keys its record
+// of the selection on the oid4vp flow id, so the selection carries no
+// handle of its own (Section 3.2.3.1).
 type QuerySelection struct {
-	QueryID         string `json:"query_id"`
-	SelectionHandle string `json:"selection_handle"`
+	QueryID string `json:"query_id"`
 }
 
 // SelectCredentialsParams are the params of a select_credentials action
@@ -46,18 +47,16 @@ func selErr(reason string) error { return fmt.Errorf("%w: %s", ErrSelectCredenti
 // and the rules of Section 3.2.3.1 that need no request:
 //
 //   - exactly the members consent (boolean, required) and selections; each
-//     selection has exactly query_id and selection_handle, both required
-//     strings; unknown members, duplicate members, nulls and wrong types are
-//     refused;
+//     selection has exactly query_id, a required string — a selection is
+//     {query_id} and nothing else, so the selection_handle of earlier
+//     drafts is refused as an unknown member of a closed set; unknown
+//     members, duplicate members, nulls and wrong types are refused;
 //   - consent true needs at least one selection; consent false needs none;
 //   - a query_id is 1 to 256 characters without whitespace or control,
 //     zero-width or byte-order-mark characters;
-//   - a selection_handle is 22 or more base64url characters without padding;
-//     it is the same in every selection;
 //   - no query_id is repeated.
 //
-// That each query_id is an id of the verifier's request, and that the handle
-// is the match result's, is Check.
+// That each query_id is an id of the verifier's request is Check.
 func ParseSelectCredentials(raw json.RawMessage) (*SelectCredentialsParams, error) {
 	m, err := closedObject(raw)
 	if err != nil {
@@ -103,9 +102,6 @@ func parseSelections(raw json.RawMessage) ([]QuerySelection, error) {
 			return nil, selErr("a query_id is repeated")
 		}
 		seen[sel.QueryID] = true
-		if len(out) > 0 && sel.SelectionHandle != out[0].SelectionHandle {
-			return nil, selErr("selection_handle differs between selections")
-		}
 		out = append(out, sel)
 	}
 	return out, nil
@@ -118,20 +114,16 @@ func parseSelection(raw json.RawMessage) (QuerySelection, error) {
 		return sel, selErr("a selection is not an object")
 	}
 	for k := range m {
-		if k != "query_id" && k != "selection_handle" {
+		if k != "query_id" {
 			return sel, selErr("a selection has an unknown member")
 		}
 	}
 	q, hasQ := m["query_id"]
-	h, hasH := m["selection_handle"]
-	if !hasQ || !hasH {
-		return sel, selErr("a selection lacks query_id or selection_handle")
+	if !hasQ {
+		return sel, selErr("a selection lacks query_id")
 	}
 	if !isNotNull(q) || json.Unmarshal(q, &sel.QueryID) != nil || !validQueryID(sel.QueryID) {
 		return sel, selErr("query_id is not a query id")
-	}
-	if !isNotNull(h) || json.Unmarshal(h, &sel.SelectionHandle) != nil || !validSelectionHandle(sel.SelectionHandle) {
-		return sel, selErr("selection_handle is not a handle")
 	}
 	return sel, nil
 }
@@ -158,9 +150,9 @@ func validQueryID(id string) bool {
 // Check applies what only the orchestrator, which holds the verifier's
 // request, can: every query_id is one of requestQueryIDs (the ids of the
 // DCQL credential queries, or of the input descriptors of a Presentation
-// Exchange request), and, when the match result carried a handle
-// (matchHandle non-empty), the selections' handle is that handle.
-func (p *SelectCredentialsParams) Check(requestQueryIDs []string, matchHandle string) error {
+// Exchange request). The selections carry no handle to check against a
+// match result: the wallet keys its record on the flow id (Section 3.2.3.1).
+func (p *SelectCredentialsParams) Check(requestQueryIDs []string) error {
 	known := make(map[string]bool, len(requestQueryIDs))
 	for _, id := range requestQueryIDs {
 		known[id] = true
@@ -169,23 +161,6 @@ func (p *SelectCredentialsParams) Check(requestQueryIDs []string, matchHandle st
 		if !known[s.QueryID] {
 			return selErr("a query_id is not an id in the request")
 		}
-		if matchHandle != "" && s.SelectionHandle != matchHandle {
-			return selErr("selection_handle differs from the match result's")
-		}
 	}
 	return nil
-}
-
-// SignInclusion returns what the sign_presentation that follows a consenting
-// action carries: credentials_to_include and selection_handle (Section
-// 3.2.5). Both are empty for a declined action.
-func (p *SelectCredentialsParams) SignInclusion() ([]CredentialQueryRef, string) {
-	if !p.Consent || len(p.Selections) == 0 {
-		return nil, ""
-	}
-	refs := make([]CredentialQueryRef, len(p.Selections))
-	for i, s := range p.Selections {
-		refs[i] = CredentialQueryRef{CredentialQueryID: s.QueryID}
-	}
-	return refs, p.Selections[0].SelectionHandle
 }
