@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/jcs"
 )
 
 func TestChallengeSignaturePayload(t *testing.T) {
@@ -12,6 +14,19 @@ func TestChallengeSignaturePayload(t *testing.T) {
 	payload, err := ChallengeSignaturePayload("ch-9f8e7d6c", "ses-a1b2c3d4", "x509:san:dns:alice.example.com", ts)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// The payload M is the RFC 8785 form of the 4.4.3 example: the members
+	// sorted ("sender" before "session_id"), no space after ':', minimal
+	// string escaping. A byte-level pin, so the Go and Rust implementations
+	// of the same signature provably agree.
+	const wantBytes = `{"challenge":"ch-9f8e7d6c","sender":"x509:san:dns:alice.example.com","session_id":"ses-a1b2c3d4","timestamp":"2026-04-29T10:15:31Z"}`
+	if string(payload) != wantBytes {
+		t.Fatalf("payload:\n got %s\nwant %s", payload, wantBytes)
+	}
+	// The bytes are already canonical: canonicalizing them changes nothing.
+	if again, err := jcs.Canonicalize(payload); err != nil || string(again) != wantBytes {
+		t.Fatalf("payload is not the RFC 8785 form: %s (%v)", again, err)
 	}
 
 	var decoded map[string]string
