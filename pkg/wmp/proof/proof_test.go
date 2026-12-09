@@ -2,10 +2,13 @@ package proof
 
 import (
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -17,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirosfoundation/go-cryptoutil/ed448"
 )
 
 var epoch = time.Unix(1795526400, 0)
@@ -582,4 +587,304 @@ func TestVerifiesAProofMadeByWmpJS(t *testing.T) {
 	if _, err := v.Verify(jsProof, want); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("another session: %v", err)
 	}
+}
+
+// newEd448Key makes an Ed448 key pair.
+func newEd448Key(t *testing.T) (ed448.PublicKey, ed448.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed448.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub, priv
+}
+
+// newMLDSAKey makes an ML-DSA key pair of the parameter set alg names.
+func newMLDSAKey(t *testing.T, alg string) *mldsa.PrivateKey {
+	t.Helper()
+	priv, err := mldsa.GenerateKey(mldsaParameters(alg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+// TestNewSignerAlgorithms pins the key-to-algorithm mapping, the registry
+// of WMP Core section 5.4a restricted to what this package implements:
+// the fully-specified "Ed448" and ML-DSA identifiers for the new keys, and
+// the identifiers the package already carried for the rest.
+func TestNewSignerAlgorithms(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPriv := newEd448Key(t)
+	keys := map[string]crypto.Signer{
+		AlgES256:   mustECDSAKey(t, elliptic.P256()),
+		AlgES384:   ecKey,
+		AlgES512:   mustECDSAKey(t, elliptic.P521()),
+		AlgEdDSA:   ed25519.PrivateKey(mustEd25519Key(t)),
+		AlgEd448:   edPriv,
+		AlgMLDSA44: newMLDSAKey(t, AlgMLDSA44),
+		AlgMLDSA65: newMLDSAKey(t, AlgMLDSA65),
+		AlgMLDSA87: newMLDSAKey(t, AlgMLDSA87),
+	}
+	for want, key := range keys {
+		signer, err := NewSigner(key)
+		if err != nil {
+			t.Fatalf("%s: %v", want, err)
+		}
+		if got := signer.Algorithm(); got != want {
+			t.Fatalf("key of %s signs as %q", want, got)
+		}
+	}
+}
+
+func mustECDSAKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func mustEd25519Key(t *testing.T) []byte {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+// TestNewSignerRefusesKeysOutsideWhatItImplements pins the fail-closed
+// rule of WMP Core section 5.4a on the signing side: an RSA key is in the
+// registry but not implemented here, and an X25519 key is an agreement
+// key RFC 8037 section 3.2 forbids for signing — neither may be silently
+// mapped onto an algorithm this package does implement.
+func TestNewSignerRefusesKeysOutsideWhatItImplements(t *testing.T) {
+	if signer, err := NewSigner(&rsa.PrivateKey{}); err == nil || signer != nil {
+		t.Fatal("an RSA key was accepted")
+	}
+	x25519, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, pub := range map[string]crypto.PublicKey{
+		"an RSA key, registered but unimplemented": &rsa.PublicKey{},
+		"an X25519 agreement key":                  x25519.Public(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := algorithmFor(pub); err == nil {
+				t.Fatal("the key has an algorithm")
+			}
+		})
+	}
+}
+
+// TestRoundTripEd448Proof runs a full proof with an Ed448 key over the
+// "kid" form. Ed448 has no X.509 form Go's standard library parses, so a
+// DID Document key id is how an Ed448 credential names its key (WMP Core
+// section 4.4.8's signed_challenge shape).
+func TestRoundTripEd448Proof(t *testing.T) {
+	pub, priv := newEd448Key(t)
+	signer, err := NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Creator{Signer: signer, KeyID: "did:web:wallet.example.com#ed448", Now: fixedNow}
+	v := &Verifier{Now: fixedNow, ResolveKey: func(kid string) (crypto.PublicKey, error) {
+		if kid != c.KeyID {
+			return nil, errors.New("unknown")
+		}
+		return pub, nil
+	}}
+	req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	p, err := v.Verify(mustProof(t, c, req), want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Algorithm != AlgEd448 || p.KeyID != c.KeyID || p.Chain != nil {
+		t.Fatalf("proof %+v", p)
+	}
+	// The header never says "EdDSA" for an Ed448 key: the polymorphic name
+	// cannot say which curve signed, which is why WMP Core section 5.4a
+	// sends new deployments to the fully-specified names.
+	if hdr := proofHeader(t, mustProof(t, c, req)); hdr["alg"] != AlgEd448 {
+		t.Fatalf("header %v", hdr)
+	}
+}
+
+// TestRoundTripMLDSAProof runs a full proof with each ML-DSA parameter
+// set over the "x5c" form: a leaf certificate carrying the ML-DSA key,
+// which Go 1.27's crypto/x509 parses per RFC 9881, answered by a Verifier
+// whose Algorithms is nil — the default list, which the parameter sets
+// are now part of.
+func TestRoundTripMLDSAProof(t *testing.T) {
+	for _, alg := range []string{AlgMLDSA44, AlgMLDSA65, AlgMLDSA87} {
+		t.Run(alg, func(t *testing.T) {
+			p := newPKI(t)
+			priv := newMLDSAKey(t, alg)
+			signer, err := NewSigner(priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &Creator{
+				Signer: signer,
+				Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
+				Now:    fixedNow,
+			}
+			v := &Verifier{Roots: p.roots, Now: fixedNow}
+			req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+			want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+			got, err := v.Verify(mustProof(t, c, req), want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Algorithm != alg || len(got.Chain) != 2 || got.Chain[0].URIs[0].String() != "https://wallet.example.com" {
+				t.Fatalf("proof %+v", got)
+			}
+		})
+	}
+}
+
+// TestVerifyRefusesTheWrongAlgorithmForKey swaps the "alg" of an otherwise
+// valid ML-DSA-44 proof to another parameter set's identifier: the
+// identifier names the set (RFC 9964 section 3), so the key does not fit
+// it and the proof fails closed.
+func TestVerifyRefusesTheWrongAlgorithmForKey(t *testing.T) {
+	p := newPKI(t)
+	priv := newMLDSAKey(t, AlgMLDSA44)
+	signer, err := NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Creator{
+		Signer: signer,
+		Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
+		Now:    fixedNow,
+	}
+	v := &Verifier{Roots: p.roots, Now: fixedNow}
+	req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	compact := mustProof(t, c, req)
+	forged, err := withHeaderAlg(compact, AlgMLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(forged, want); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("an ML-DSA-44 key signed as %s: %v", AlgMLDSA65, err)
+	}
+	// The polymorphic EdDSA identifier fits neither: an Edwards key of
+	// one curve must not be answered as the family name.
+	forged, err = withHeaderAlg(compact, AlgEdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(forged, want); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("an ML-DSA key signed as %s: %v", AlgEdDSA, err)
+	}
+}
+
+// TestDefaultAlgorithmsFailClosed pins the other half of WMP Core
+// section 5.4a: an identifier the registry lists but this package does
+// not implement, and an identifier no registry lists, are both refused
+// by the default allowlist — never silently mapped onto a near one.
+func TestDefaultAlgorithmsFailClosed(t *testing.T) {
+	p := newPKI(t)
+	priv := newMLDSAKey(t, AlgMLDSA44)
+	signer, err := NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Creator{
+		Signer: signer,
+		Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
+		Now:    fixedNow,
+	}
+	v := &Verifier{Roots: p.roots, Now: fixedNow}
+	req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+	for _, alg := range []string{"ES256K", "RS256", "ESB256", "ML-DSA", "Ed448ph"} {
+		t.Run(alg, func(t *testing.T) {
+			forged, err := withHeaderAlg(mustProof(t, c, req), alg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = v.Verify(forged, want)
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s was accepted by the default allowlist: %v", alg, err)
+			}
+		})
+	}
+}
+
+// TestVerifyRefusesATypedNilResolvedKey pins that a resolver handing back
+// a typed nil pointer is answered with ErrInvalid, not a panic: the rule
+// that no panic leaves this package on credential input.
+func TestVerifyRefusesATypedNilResolvedKey(t *testing.T) {
+	_, priv := newEd448Key(t)
+	signer, err := NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Creator{Signer: signer, KeyID: "did:web:wallet.example.com#key", Now: fixedNow}
+	for name, key := range map[string]crypto.PublicKey{
+		"a typed nil ML-DSA key": (*mldsa.PublicKey)(nil),
+		"a zero Ed448 key":       ed448.PublicKey{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := &Verifier{Now: fixedNow, ResolveKey: func(string) (crypto.PublicKey, error) { return key, nil }}
+			req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+			want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
+			if _, err := v.Verify(mustProof(t, c, req), want); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("got %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+func mustProof(t *testing.T, c *Creator, req Request) string {
+	t.Helper()
+	compact, err := c.Proof(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return compact
+}
+
+// proofHeader decodes the protected header of a compact proof.
+func proofHeader(t *testing.T, compact string) map[string]any {
+	t.Helper()
+	raw, err := b64.DecodeString(strings.Split(compact, ".")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var header map[string]any
+	if err := json.Unmarshal(raw, &header); err != nil {
+		t.Fatal(err)
+	}
+	return header
+}
+
+// withHeaderAlg rebuilds a compact proof with another "alg", leaving the
+// signature alone: the forgery a peer that relabels a proof would send.
+func withHeaderAlg(compact, alg string) (string, error) {
+	parts := strings.Split(compact, ".")
+	raw, err := b64.DecodeString(parts[0])
+	if err != nil {
+		return "", err
+	}
+	var header map[string]any
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return "", err
+	}
+	header["alg"] = alg
+	encoded, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	return b64.EncodeToString(encoded) + "." + parts[1] + "." + parts[2], nil
 }
