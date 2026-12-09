@@ -443,6 +443,106 @@ func TestFromHeader(t *testing.T) {
 	}
 }
 
+func testRequest(auth, dpop string) *http.Request {
+	r, _ := http.NewRequest(http.MethodPost, "https://relay.example.com/wmp", nil)
+	if auth != "" {
+		r.Header.Set("Authorization", auth)
+	}
+	if dpop != "" {
+		r.Header.Set(ProofHeader, dpop)
+	}
+	return r
+}
+
+func TestFromRequest(t *testing.T) {
+	// The WMP form (WMP Core section 4.4.8): the proof alone in Authorization.
+	if compact, token, ok := FromRequest(testRequest("DPoP a.b.c", "")); !ok || compact != "a.b.c" || token != "" {
+		t.Errorf("wmp form: %q %q %v", compact, token, ok)
+	}
+	// The RFC 9449 form (section 7.1): the proof in the DPoP header, the
+	// access token in Authorization.
+	if compact, token, ok := FromRequest(testRequest("DPoP tok", "a.b.c")); !ok || compact != "a.b.c" || token != "tok" {
+		t.Errorf("rfc 9449 form: %q %q %v", compact, token, ok)
+	}
+	// A token-endpoint request: a proof with no access token yet.
+	if compact, token, ok := FromRequest(testRequest("", "a.b.c")); !ok || compact != "a.b.c" || token != "" {
+		t.Errorf("no token: %q %q %v", compact, token, ok)
+	}
+	// A token under another scheme is not the RFC 9449 form's token.
+	if _, token, ok := FromRequest(testRequest("Bearer tok", "a.b.c")); !ok || token != "" {
+		t.Errorf("bearer with a proof: %q %v", token, ok)
+	}
+	// No proof at all.
+	if _, _, ok := FromRequest(testRequest("", "")); ok {
+		t.Error("no headers: ok")
+	}
+	if _, _, ok := FromRequest(testRequest("Bearer tok", "")); ok {
+		t.Error("bearer only: ok")
+	}
+}
+
+// The RFC 9449 wire form end to end: the proof carries "ath", the hash of the
+// presented access token (section 4.3 step 12), and VerifyRequest checks it
+// and hands the token to the caller as Proof.AccessToken.
+func TestVerifyRequestDPoPWithAccessToken(t *testing.T) {
+	f := newFixture(t, elliptic.P256())
+	const token = "Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"
+	f.req.AccessToken = token
+	compact := f.proof(t)
+
+	r := testRequest("DPoP "+token, compact)
+	p, err := f.verifier.VerifyRequest(r, "https://relay.example.com/wmp", "ses-a1b2c3d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AccessToken != token {
+		t.Fatalf("access token %q", p.AccessToken)
+	}
+	if p.TokenHash != tokenHash(token) {
+		t.Fatalf("ath %q", p.TokenHash)
+	}
+
+	// A different token presented with the same proof: the ath no longer
+	// matches (section 4.3 step 12).
+	r = testRequest("DPoP another-token", compact)
+	if _, err := f.verifier.VerifyRequest(r, "https://relay.example.com/wmp", "ses-a1b2c3d4"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong token: %v", err)
+	}
+
+	// The proof alone in Authorization (the WMP form) carries an ath for a
+	// token the request never presented: refused.
+	r = testRequest("DPoP "+compact, "")
+	if _, err := f.verifier.VerifyRequest(r, "https://relay.example.com/wmp", "ses-a1b2c3d4"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ath without a token: %v", err)
+	}
+}
+
+func TestAuthorizeWithToken(t *testing.T) {
+	f := newFixture(t, elliptic.P256())
+	const token = "Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"
+	r, _ := http.NewRequest(http.MethodPost, "https://relay.example.com/wmp", nil)
+	if err := f.creator.AuthorizeWithToken(r, "ses-a1b2c3d4", token); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Header.Get("Authorization"); got != "DPoP "+token {
+		t.Fatalf("Authorization %q", got)
+	}
+	compact := r.Header.Get(ProofHeader)
+	if compact == "" || compact == token {
+		t.Fatalf("DPoP header %q", compact)
+	}
+	p, err := f.verifier.VerifyRequest(r, "https://relay.example.com/wmp", "ses-a1b2c3d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AccessToken != token || p.TokenHash != tokenHash(token) {
+		t.Fatalf("token %q ath %q", p.AccessToken, p.TokenHash)
+	}
+	if err := f.creator.AuthorizeWithToken(r, "ses-a1b2c3d4", ""); err == nil {
+		t.Fatal("empty token: no error")
+	}
+}
+
 func TestNewSignerRefusesUnsupportedKeys(t *testing.T) {
 	if _, err := NewSigner(nil); err == nil {
 		t.Error("nil key")

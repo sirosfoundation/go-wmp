@@ -41,6 +41,13 @@ type Proof struct {
 	KeyID string
 	// Key is the public key that verified the signature.
 	Key crypto.PublicKey
+	// AccessToken is the raw access token the request presented alongside
+	// the proof (the RFC 9449 form): empty for the WMP form, and for an
+	// RFC 9449 request that carries none. When it is set, the proof's "ath"
+	// was verified to be its hash (RFC 9449 section 4.3 step 12). The
+	// caller still validates the token itself, and that it is bound to this
+	// key (the same step's second bullet).
+	AccessToken string
 }
 
 // ReplayCache remembers proof identifiers for as long as a proof stays
@@ -180,21 +187,31 @@ func (p *Proof) checkBinding(want Expect) error {
 	return nil
 }
 
-// VerifyRequest checks the proof in the Authorization header of r. url is
-// the URL the client sent the request to; when it is empty it is taken from
-// r (see RequestURL), which is only right when no proxy rewrites the request.
-// When sessionID is empty the "sid" claim is not compared: the caller MUST
-// compare the returned Proof.SessionID with the session the request names
-// (none for a wmp.session.create).
+// VerifyRequest checks the proof of an HTTP request, in either wire form
+// (see FromRequest): the WMP form, the proof alone in the Authorization
+// header, or the RFC 9449 form, the proof in the DPoP header with the access
+// token in Authorization. In the RFC 9449 form the proof must carry "ath",
+// the hash of the presented token (section 4.3 step 12); the token itself is
+// the caller's to validate, reachable as the returned Proof's AccessToken.
+// url is the URL the client sent the request to; when it is empty it is
+// taken from r (see RequestURL), which is only right when no proxy rewrites
+// the request. When sessionID is empty the "sid" claim is not compared: the
+// caller MUST compare the returned Proof.SessionID with the session the
+// request names (none for a wmp.session.create).
 func (v *Verifier) VerifyRequest(r *http.Request, url, sessionID string) (*Proof, error) {
-	compact, ok := FromHeader(r.Header.Get("Authorization"))
+	compact, token, ok := FromRequest(r)
 	if !ok {
-		return nil, invalid("no proof in the Authorization header")
+		return nil, invalid("no proof in the request")
 	}
 	if url == "" {
 		url = RequestURL(r)
 	}
-	return v.Verify(compact, Expect{Method: r.Method, URL: url, SessionID: sessionID})
+	p, err := v.Verify(compact, Expect{Method: r.Method, URL: url, SessionID: sessionID, AccessToken: token})
+	if err != nil {
+		return nil, err
+	}
+	p.AccessToken = token
+	return p, nil
 }
 
 // RequestURL returns the URL of a server request as seen by this process:

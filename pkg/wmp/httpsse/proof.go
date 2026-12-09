@@ -12,6 +12,13 @@ import (
 // Core section 4.4.8. A request that names a session needs a proof whose
 // "sid" is that session. A wmp.session.create is authenticated by a proof
 // without a "sid", or, when it carries no proof, by Authenticate.
+//
+// Both wire forms of section 4.4.8 and RFC 9449 are accepted: the proof
+// alone in Authorization (the WMP form), or the proof in the DPoP header
+// with the access token in Authorization (the RFC 9449 form) — in which case
+// the proof's "ath" must be the hash of the presented token (RFC 9449
+// section 4.3 step 12) and the token is the Principal callback's to
+// validate.
 type ProofConfig struct {
 	// Verifier checks the proofs. Required.
 	Verifier *proof.Verifier
@@ -19,7 +26,12 @@ type ProofConfig struct {
 	// Principal maps a verified proof to the Principal it authenticates,
 	// from the leaf certificate's SAN or the key id. It decides who may
 	// create a session with a proof: go-wmp has verified the proof, not
-	// that its identity is welcome. The session lookup
+	// that its identity is welcome. A request in the RFC 9449 form also
+	// carries an access token (p.AccessToken, its hash already checked
+	// against the proof's "ath" per RFC 9449 section 4.3 step 12); the
+	// callback validates that token itself, and that it is bound to the
+	// proof's key (the same step's second bullet) — a Bearer token is not
+	// accepted (RFC 9449 section 7.2). The session lookup
 	// then admits the request only on a session that Principal created,
 	// which is the identity match of the verification's last step: a proof
 	// of another identity is answered as an unknown session (-31000, or 404
@@ -44,7 +56,7 @@ type proofState struct {
 // authenticate verifies the proof of r, if it carries one. ok is false when
 // there is none (state.presented false) or it does not pass (true).
 func (c *ProofConfig) authenticate(r *http.Request) (wmp.Principal, proofState, bool) {
-	if _, presented := proof.FromHeader(r.Header.Get("Authorization")); !presented {
+	if _, _, presented := proof.FromRequest(r); !presented {
 		return wmp.Principal{}, proofState{}, false
 	}
 	state := proofState{presented: true}

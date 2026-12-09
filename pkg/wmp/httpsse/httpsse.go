@@ -36,6 +36,10 @@ type Transport struct {
 	sseReader *bufio.Reader
 	sseResp   *http.Response
 
+	// accessToken names the access token each request also carries (see
+	// WithAccessToken); nil when requests carry proofs alone.
+	accessToken func(sessionID string) string
+
 	// Incoming message buffer
 	incoming chan []byte
 	mu       sync.Mutex
@@ -66,9 +70,22 @@ func WithHeaders(h http.Header) ClientOption {
 // WithProof sends a per-request proof (WMP Core section 4.4.8) as the
 // Authorization header of the session create (a proof without "sid"), of
 // every POST that names a session and of each event stream. It replaces an
-// Authorization header set with WithHeaders on those requests.
+// Authorization header set with WithHeaders on those requests — unless
+// WithAccessToken also names a token, in which case the request goes out in
+// the RFC 9449 form (section 7.1): the proof in the DPoP header, the token
+// in Authorization, and the proof's "ath" the hash of the token.
 func WithProof(c *proof.Creator) ClientOption {
 	return func(t *Transport) { t.proofs = c }
+}
+
+// WithAccessToken names the access token each request also carries, by the
+// session it is sent on ("" for a session create). With WithProof, requests
+// are sent in the RFC 9449 form (section 7.1): the proof in the DPoP header,
+// the token in Authorization, and the proof's "ath" the hash of the token
+// (section 4.3 step 12) — the form a resource server that knows the
+// sender-constrained token requires. Without WithProof it does nothing.
+func WithAccessToken(token func(sessionID string) string) ClientOption {
+	return func(t *Transport) { t.accessToken = token }
 }
 
 // WithInsecure allows plain http:// endpoints and disables TLS certificate
@@ -140,10 +157,8 @@ func (t *Transport) ConnectSSE(ctx context.Context, sessionID string) error {
 			req.Header.Add(k, v)
 		}
 	}
-	if t.proofs != nil {
-		if err := t.proofs.Authorize(req, sessionID); err != nil {
-			return fmt.Errorf("sse request: %w", err)
-		}
+	if err := t.authorize(req, sessionID); err != nil {
+		return fmt.Errorf("sse request: %w", err)
 	}
 	// Send Last-Event-ID for replay on reconnection.
 	t.mu.Lock()
@@ -322,7 +337,25 @@ func (t *Transport) prove(req *http.Request, data []byte) error {
 	if sid == "" && !isSessionCreate(data) {
 		return nil
 	}
-	return t.proofs.Authorize(req, sid)
+	return t.authorize(req, sid)
+}
+
+// authorize adds the proof of a request on sessionID, in the form the
+// transport is configured for: the proof alone in Authorization (WMP Core
+// section 4.4.8), or, when WithAccessToken names a token for the session, the
+// RFC 9449 form (section 7.1) — the proof in the DPoP header with the token
+// in Authorization and its hash in the proof's "ath". A transport without
+// WithProof carries no proof at all.
+func (t *Transport) authorize(req *http.Request, sessionID string) error {
+	if t.proofs == nil {
+		return nil
+	}
+	if t.accessToken != nil {
+		if token := t.accessToken(sessionID); token != "" {
+			return t.proofs.AuthorizeWithToken(req, sessionID, token)
+		}
+	}
+	return t.proofs.Authorize(req, sessionID)
 }
 
 func isSessionCreate(data []byte) bool {
