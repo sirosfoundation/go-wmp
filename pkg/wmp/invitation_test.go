@@ -158,7 +158,10 @@ func TestInvitationSigningPayloadIsJCS(t *testing.T) {
 	}
 }
 
-func invitationTestKey(t *testing.T) (proof.Signer, InvitationSignatureVerifier) {
+// invitationTestKey returns the §2.3 test trio: a working signer, a verifier
+// that resolves only the matching kid, and the public key for verifiers that
+// accept any kid (the crafted-signature tests below).
+func invitationTestKey(t *testing.T) (proof.Signer, InvitationSignatureVerifier, crypto.PublicKey) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -177,7 +180,7 @@ func invitationTestKey(t *testing.T) (proof.Signer, InvitationSignatureVerifier)
 			return pub, nil
 		},
 	}}
-	return signer, verifier
+	return signer, verifier, pub
 }
 
 // TestSignInvitationAndVerify walks the 2.3 construction and verification:
@@ -185,7 +188,7 @@ func invitationTestKey(t *testing.T) (proof.Signer, InvitationSignatureVerifier)
 // RFC 8785 payload, and InvitationSignatureVerifier accepts it — through a
 // URI round trip too, the form an invitee receives.
 func TestSignInvitationAndVerify(t *testing.T) {
-	signer, verifier := invitationTestKey(t)
+	signer, verifier, _ := invitationTestKey(t)
 	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +231,7 @@ func TestSignInvitationAndVerify(t *testing.T) {
 }
 
 func TestSignInvitationRefusesAKidThatDoesNotNameTheSender(t *testing.T) {
-	signer, _ := invitationTestKey(t)
+	signer, _, _ := invitationTestKey(t)
 	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -239,7 +242,7 @@ func TestSignInvitationRefusesAKidThatDoesNotNameTheSender(t *testing.T) {
 }
 
 func TestVerifyInvitationRefuses(t *testing.T) {
-	signer, verifier := invitationTestKey(t)
+	signer, verifier, _ := invitationTestKey(t)
 	base, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -535,5 +538,118 @@ func TestGenerateNonce_Uniqueness(t *testing.T) {
 			t.Fatalf("duplicate nonce generated: %q", nonce)
 		}
 		seen[nonce] = true
+	}
+}
+
+// failingSigner implements proof.Signer and fails on every signature, so
+// SignInvitation's signer-error arm is reachable.
+type failingSigner struct{}
+
+func (failingSigner) Algorithm() string { return proof.AlgEdDSA }
+
+func (failingSigner) Sign([]byte) ([]byte, error) { return nil, errors.New("signing failed") }
+
+// TestSignInvitationRefusesBadInput covers the construction's refusal arms:
+// no invitation, no signer, a kid with an empty key fragment, a payload that
+// does not marshal, one that has no RFC 8785 form, and a signer that fails.
+func TestSignInvitationRefusesBadInput(t *testing.T) {
+	signer, _, _ := invitationTestKey(t)
+	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SignInvitation(nil, signer, signature.Options{KeyID: "a#b"}); err == nil {
+		t.Error("no invitation: no error")
+	}
+	if err := SignInvitation(inv, nil, signature.Options{KeyID: inv.Sender + "#key-1"}); err == nil {
+		t.Error("no signer: no error")
+	}
+	// A kid with an empty key fragment does not name the sender.
+	if err := SignInvitation(inv, signer, signature.Options{KeyID: inv.Sender + "#"}); err == nil {
+		t.Error("empty key fragment: no error")
+	}
+	// A capability that is not JSON does not marshal.
+	unmarshalable := *inv
+	unmarshalable.Capabilities = Capabilities{"m": json.RawMessage("{invalid")}
+	if err := SignInvitation(&unmarshalable, signer, signature.Options{KeyID: inv.Sender + "#key-1"}); err == nil {
+		t.Error("unmarshalable payload: no error")
+	}
+	// A lone surrogate escape has no RFC 8785 form.
+	nonCanonical := *inv
+	nonCanonical.Capabilities = Capabilities{"m": json.RawMessage(`"\ud800"`)}
+	if err := SignInvitation(&nonCanonical, signer, signature.Options{KeyID: inv.Sender + "#key-1"}); err == nil {
+		t.Error("payload with no canonical form: no error")
+	}
+	if err := SignInvitation(inv, failingSigner{}, signature.Options{KeyID: inv.Sender + "#key-1"}); err == nil {
+		t.Error("failing signer: no error")
+	}
+}
+
+// TestVerifyInvitationRefusesCraftedSignatures reaches the verifier's own
+// rules, past the JWS check: signatures made directly with signature.Sign
+// (not through SignInvitation, which refuses them itself) so the kid rule and
+// the 2.3 x5c rule are what fires.
+func TestVerifyInvitationRefusesCraftedSignatures(t *testing.T) {
+	signer, verifier, pub := invitationTestKey(t)
+	accepting := InvitationSignatureVerifier{signature.Verifier{
+		ResolveKey: func(string) (crypto.PublicKey, error) { return pub, nil },
+	}}
+
+	// A kid that names a sender other than the invitation's.
+	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := inv.SigningPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signature.Sign(payload, signer, signature.Options{KeyID: "did:key:someone-else#key-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv.Signature = sig
+	if err := accepting.VerifyInvitation(context.Background(), inv); err == nil {
+		t.Error("a kid that names another sender: no error")
+	}
+
+	// The 2.3 x5c rule: an x509 sender whose kid resolves but that presents
+	// no certificate chain.
+	x509Inv, err := NewInvitation("x509:san:dns:wallet.example.com", "x509:san:dns:wallet.example.com", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err = x509Inv.SigningPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err = signature.Sign(payload, signer, signature.Options{KeyID: x509Inv.Sender + "#key-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x509Inv.Signature = sig
+	if err := accepting.VerifyInvitation(context.Background(), x509Inv); err == nil {
+		t.Error("x509 sender with no x5c chain: no error")
+	}
+
+	// No invitation at all.
+	if err := accepting.VerifyInvitation(context.Background(), nil); err == nil {
+		t.Error("no invitation: no error")
+	}
+
+	// A payload that cannot be rebuilt under a present signature: the
+	// signed invitation acquires a capability with no RFC 8785 form.
+	signedInv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignInvitation(signedInv, signer, signature.Options{KeyID: signedInv.Sender + "#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}); err != nil {
+		t.Fatal(err)
+	}
+	broken := *signedInv
+	broken.Capabilities = Capabilities{"m": json.RawMessage(`"\ud800"`)}
+	if err := verifier.VerifyInvitation(context.Background(), &broken); err == nil {
+		t.Error("payload with no canonical form: no error")
 	}
 }
