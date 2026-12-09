@@ -34,11 +34,12 @@ type MatchSubFlowParams struct {
 }
 
 // MatchResult is the result of a match flow. It holds no credential data: a
-// closed set of four members.
+// closed set of three members (Section 3.3.2: the selection_handle of
+// earlier drafts is gone, and a result that carries it is refused as an
+// unknown member).
 type MatchResult struct {
 	Satisfiable         bool     `json:"satisfiable"`
 	SatisfiableQueryIDs []string `json:"satisfiable_query_ids,omitempty"`
-	SelectionHandle     string   `json:"selection_handle,omitempty"`
 	Code                string   `json:"code,omitempty"`
 }
 
@@ -51,10 +52,10 @@ func matchErr(reason string) error { return fmt.Errorf("%w: %s", ErrMatchResult,
 // ValidateMatchResult checks the result of a match flow against the closed set
 // of Section 3.3.2 (schema/methods/match-result.json): exactly the members
 // satisfiable (boolean, required), satisfiable_query_ids (unique strings, each
-// one of queryIDs), selection_handle (22 or more base64url characters) and
-// code (no_match, insufficient or error; required when satisfiable is false,
-// absent when true). Unknown members, duplicate members, nulls and wrong
-// types are refused. It reads only shapes: errors never echo the result.
+// one of queryIDs) and code (no_match, insufficient or error; required when
+// satisfiable is false, absent when true). Unknown members, duplicate
+// members, nulls and wrong types are refused. It reads only shapes: errors
+// never echo the result.
 func ValidateMatchResult(result json.RawMessage, queryIDs []string) error {
 	m, err := closedObject(result)
 	if err != nil {
@@ -62,7 +63,7 @@ func ValidateMatchResult(result json.RawMessage, queryIDs []string) error {
 	}
 	for k := range m {
 		switch k {
-		case "satisfiable", "satisfiable_query_ids", "selection_handle", "code":
+		case "satisfiable", "satisfiable_query_ids", "code":
 		default:
 			return matchErr("unknown member")
 		}
@@ -74,12 +75,6 @@ func ValidateMatchResult(result json.RawMessage, queryIDs []string) error {
 	if raw, ok := m["satisfiable_query_ids"]; ok {
 		if err := checkQueryIDs(raw, queryIDs); err != nil {
 			return err
-		}
-	}
-	if raw, ok := m["selection_handle"]; ok {
-		var h string
-		if !isNotNull(raw) || json.Unmarshal(raw, &h) != nil || !validSelectionHandle(h) {
-			return matchErr("selection_handle is not a handle")
 		}
 	}
 	return checkMatchCode(m, satisfiable)
