@@ -871,7 +871,7 @@ func proofHeader(t *testing.T, compact string) map[string]any {
 
 // withHeaderAlg rebuilds a compact proof with another "alg", leaving the
 // signature alone: the forgery a peer that relabels a proof would send.
-func withHeaderAlg(compact string, alg string) (string, error) {
+func withHeaderAlg(compact, alg string) (string, error) {
 	parts := strings.Split(compact, ".")
 	raw, err := b64.DecodeString(parts[0])
 	if err != nil {

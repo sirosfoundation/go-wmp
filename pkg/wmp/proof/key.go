@@ -74,9 +74,9 @@ func ParsePublicKeyJWK(jwk map[string]any) (crypto.PublicKey, error) {
 // "pub" (RFC 9964 section 6) — a JWK that misses one has no thumbprint at
 // all, never one over the members that remain.
 func JWKThumbprint(jwk map[string]any) (string, error) {
-	print, err := cryptoutil.JWKThumbprint(jwk)
+	thumbprint, err := cryptoutil.JWKThumbprint(jwk)
 	if err != nil {
 		return "", fmt.Errorf("proof: no JWK thumbprint: %w", err)
 	}
-	return print, nil
+	return thumbprint, nil
 }

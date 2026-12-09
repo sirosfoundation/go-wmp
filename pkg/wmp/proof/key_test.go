@@ -30,16 +30,11 @@ func TestPublicKeyJWKForms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	edPubJWK, err := PublicKeyJWK(edPriv.Public())
+	jwk, err := PublicKeyJWK(edPriv.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if edPubJWK["kty"] != "OKP" || edPubJWK["crv"] != "Ed448" {
-		t.Fatalf("Ed448 JWK %v", edPubJWK)
-	}
-	if x, _ := edPubJWK["x"].(string); len(mustB64(t, x)) != ed448.PublicKeySize {
-		t.Fatalf("Ed448 x is not the %d-byte raw key", ed448.PublicKeySize)
-	}
+	wantOKPJWK(t, jwk, "Ed448", ed448.PublicKeySize)
 
 	for alg := range mldsaSizes {
 		t.Run(alg, func(t *testing.T) {
@@ -51,14 +46,33 @@ func TestPublicKeyJWKForms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if jwk["kty"] != "AKP" || jwk["alg"] != alg {
-				t.Fatalf("%s JWK %v", alg, jwk)
-			}
-			pub, _ := jwk["pub"].(string)
-			if len(mustB64(t, pub)) != mldsaSizes[alg].pub {
-				t.Fatalf("%s pub is %d bytes, want %d (RFC 9964 section 5)", alg, len(mustB64(t, pub)), mldsaSizes[alg].pub)
-			}
+			wantAKPJWK(t, jwk, alg)
 		})
+	}
+}
+
+// wantOKPJWK pins the members an OKP JWK carries (RFC 8037 section 2):
+// the curve in "crv" and the raw public key of size bytes in "x".
+func wantOKPJWK(t *testing.T, jwk map[string]any, crv string, size int) {
+	t.Helper()
+	if jwk["kty"] != "OKP" || jwk["crv"] != crv {
+		t.Fatalf("%s JWK %v", crv, jwk)
+	}
+	if x, _ := jwk["x"].(string); len(mustB64(t, x)) != size {
+		t.Fatalf("%s x is not the %d-byte raw key", crv, size)
+	}
+}
+
+// wantAKPJWK pins the members an AKP JWK carries (RFC 9964 section 3):
+// the parameter set in "alg" and the raw public key of the set's size in
+// "pub" (RFC 9964 section 5).
+func wantAKPJWK(t *testing.T, jwk map[string]any, alg string) {
+	t.Helper()
+	if jwk["kty"] != "AKP" || jwk["alg"] != alg {
+		t.Fatalf("%s JWK %v", alg, jwk)
+	}
+	if pub, _ := jwk["pub"].(string); len(mustB64(t, pub)) != mldsaSizes[alg].pub {
+		t.Fatalf("%s pub is %d bytes, want %d (RFC 9964 section 5)", alg, len(mustB64(t, pub)), mldsaSizes[alg].pub)
 	}
 }
 

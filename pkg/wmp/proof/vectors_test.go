@@ -133,12 +133,12 @@ func TestVerifySignatureMLDSARFC9964Vectors(t *testing.T) {
 			if err := verifySignature(vec.alg, key, mustHex(t, vec.toBeSigned), mustHex(t, vec.signature)); err != nil {
 				t.Fatalf("published signature did not verify: %v", err)
 			}
-			print, err := JWKThumbprint(jwk)
+			thumbprint, err := JWKThumbprint(jwk)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if print != vec.kid {
-				t.Fatalf("thumbprint %s, want the published kid %s", print, vec.kid)
+			if thumbprint != vec.kid {
+				t.Fatalf("thumbprint %s, want the published kid %s", thumbprint, vec.kid)
 			}
 			// An ML-DSA key signs only its own parameter set: RFC 9964
 			// section 3 makes "alg" name the set, so the identifier of
