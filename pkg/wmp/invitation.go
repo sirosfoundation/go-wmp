@@ -5,11 +5,16 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/jcs"
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/proof"
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/signature"
 )
 
 // InvitationVerifier verifies the signature on an Invitation.
@@ -40,7 +45,10 @@ type Invitation struct {
 	Label        string       `json:"label,omitempty"`
 	Capabilities Capabilities `json:"capabilities,omitempty"`
 	ExpiresAt    time.Time    `json:"expires_at"`
-	Signature    string       `json:"signature,omitempty"`
+	// Signature is the detached JWS of wmp-invitation §2.3 (compact
+	// serialization, unencoded payload) over the RFC 8785 form of the
+	// invitation without this member. Build it with SignInvitation.
+	Signature string `json:"signature,omitempty"`
 }
 
 // IsExpired returns true if the invitation has expired.
@@ -48,16 +56,96 @@ func (inv *Invitation) IsExpired() bool {
 	return !inv.ExpiresAt.IsZero() && time.Now().After(inv.ExpiresAt)
 }
 
-// SigningPayload returns the JCS-ready JSON object for signing (all fields
-// except signature). The caller is responsible for JCS canonicalization and
-// JWS construction — this method only produces the JSON to be signed.
+// SigningPayload returns the payload M that the invitation's signature
+// covers (wmp-invitation §2.3): the JSON object of all invitation fields
+// except "signature", serialized in the RFC 8785 (JCS) form the section's
+// signature construction requires. The caller builds the detached JWS over
+// exactly these bytes — or calls SignInvitation, which does.
 func (inv *Invitation) SigningPayload() ([]byte, error) {
 	// Create a copy without the Signature field.
 	type noSig Invitation
 	tmp := noSig(*inv)
 	tmp.Signature = ""
-	// Marshal — omits Signature because it's empty+omitempty.
-	return json.Marshal(tmp)
+	// jcs.Marshal omits Signature because it is empty+omitempty, and emits
+	// the members in RFC 8785 order.
+	return jcs.Marshal(tmp)
+}
+
+// SignInvitation completes inv with the signature of wmp-invitation §2.3: a
+// detached JWS (RFC 7515 compact serialization with an unencoded payload,
+// RFC 7797: "b64": false, "crit": ["b64"]) over SigningPayload, signed with
+// the sender's key, and sets inv.Signature to it. The caller then serializes
+// the invitation as usual (for example with URI).
+//
+// opts names the signing key in the JWS header (see signature.Options). For a
+// "did:key" or "did:jwk" sender, KeyID is the kid: the sender identifier plus
+// its key fragment, "<sender>#<fragment>" (§2.3). For an "x509:san:*" sender,
+// Chain is the certificate chain the header must carry (§2.3); KeyID, when
+// also set, must name the sender the same "<sender>#<fragment>" way.
+func SignInvitation(inv *Invitation, signer proof.Signer, opts signature.Options) error {
+	if inv == nil {
+		return errors.New("wmp: no invitation")
+	}
+	if signer == nil {
+		return errors.New("wmp: no signer")
+	}
+	if inv.Sender != "" && opts.KeyID != "" && !senderKeyID(inv.Sender, opts.KeyID) {
+		return fmt.Errorf("wmp: invitation kid %q does not name the sender %q", opts.KeyID, inv.Sender)
+	}
+	payload, err := inv.SigningPayload()
+	if err != nil {
+		return err
+	}
+	sig, err := signature.Sign(payload, signer, opts)
+	if err != nil {
+		return err
+	}
+	inv.Signature = sig
+	return nil
+}
+
+// senderKeyID reports whether kid is the §2.3 form for sender: the sender
+// identifier, a '#' and a non-empty key fragment.
+func senderKeyID(sender, kid string) bool {
+	prefix := sender + "#"
+	return strings.HasPrefix(kid, prefix) && len(kid) > len(prefix)
+}
+
+// InvitationSignatureVerifier verifies an invitation's signature per
+// wmp-invitation §2.3. It implements InvitationVerifier, so it plugs straight
+// into ValidateInvitationNonce. The embedded signature.Verifier does the JWS
+// work and keeps the zero value fail-closed: set Roots to accept an "x5c"
+// chain, ResolveKey to accept a "kid".
+//
+// On top of the JWS check it enforces the §2.3 header rules: a "kid", when
+// present, must name the invitation's sender as "<sender>#<key-fragment>",
+// and an "x509:" sender must present its certificate chain in "x5c". The key
+// the header resolves to is the caller's to bind to the sender: ResolveKey
+// resolves the kid, Roots anchor the chain.
+type InvitationSignatureVerifier struct {
+	signature.Verifier
+}
+
+// VerifyInvitation implements InvitationVerifier.
+func (v InvitationSignatureVerifier) VerifyInvitation(_ context.Context, inv *Invitation) error {
+	if inv == nil || inv.Signature == "" {
+		return errors.New("wmp: invitation carries no signature")
+	}
+	payload, err := inv.SigningPayload()
+	if err != nil {
+		return err
+	}
+	s, err := v.Verify(inv.Signature, payload)
+	if err != nil {
+		return err
+	}
+	if inv.Sender != "" && s.KeyID != "" && !senderKeyID(inv.Sender, s.KeyID) {
+		return fmt.Errorf("wmp: invitation kid %q does not name the sender %q", s.KeyID, inv.Sender)
+	}
+	if strings.HasPrefix(inv.Sender, "x509:") && len(s.Chain) == 0 {
+		return fmt.Errorf("wmp: x509 sender %q presents no x5c chain", inv.Sender)
+	}
+	return nil
 }
 
 // URI returns the invitation as a wmp://invite?data=<base64url> URI.
