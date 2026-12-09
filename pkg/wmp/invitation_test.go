@@ -1,12 +1,21 @@
 package wmp
 
 import (
+	"bytes"
 	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/jcs"
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/proof"
+	"github.com/sirosfoundation/go-wmp/pkg/wmp/signature"
 )
 
 func TestNewInvitation(t *testing.T) {
@@ -112,6 +121,170 @@ func TestInvitationSigningPayload(t *testing.T) {
 	}
 	if !strings.Contains(string(payload), inv.Nonce) {
 		t.Fatal("signing payload should include nonce")
+	}
+	// The payload is the RFC 8785 form already: canonicalizing it again
+	// changes nothing (wmp-invitation 2.3 step 2).
+	if again, err := jcs.Canonicalize(payload); err != nil || !bytes.Equal(again, payload) {
+		t.Fatalf("payload is not the RFC 8785 form: %s (%v)", again, err)
+	}
+}
+
+// TestInvitationSigningPayloadIsJCS pins the payload M of the wmp-invitation
+// 2.2 example: the members in RFC 8785 order (capabilities < expires_at <
+// label < nonce < provider < purpose < relay < sender), minimal escaping, and
+// the numbers in their ECMAScript form.
+func TestInvitationSigningPayloadIsJCS(t *testing.T) {
+	inv := &Invitation{
+		Provider:  "x509:san:dns:wallet.example.com",
+		Sender:    "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+		Nonce:     "inv-7f3a9b2c4e5d6f1a",
+		Relay:     "wss://wallet.example.com/wmp",
+		Purpose:   "session",
+		Label:     "Alice's Wallet",
+		ExpiresAt: time.Date(2026, 5, 29, 14, 30, 0, 0, time.UTC),
+	}
+	inv.Capabilities = Capabilities{
+		"messaging": json.RawMessage(`{"max_size": 65536}`),
+		"flows":     json.RawMessage(`{"max_concurrent": 5}`),
+	}
+
+	payload, err := inv.SigningPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"capabilities":{"flows":{"max_concurrent":5},"messaging":{"max_size":65536}},"expires_at":"2026-05-29T14:30:00Z","label":"Alice's Wallet","nonce":"inv-7f3a9b2c4e5d6f1a","provider":"x509:san:dns:wallet.example.com","purpose":"session","relay":"wss://wallet.example.com/wmp","sender":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}`
+	if string(payload) != want {
+		t.Fatalf("payload:\n got %s\nwant %s", payload, want)
+	}
+}
+
+func invitationTestKey(t *testing.T) (proof.Signer, InvitationSignatureVerifier) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := proof.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+	verifier := InvitationSignatureVerifier{signature.Verifier{
+		ResolveKey: func(id string) (crypto.PublicKey, error) {
+			if id != kid {
+				return nil, errors.New("unknown kid")
+			}
+			return pub, nil
+		},
+	}}
+	return signer, verifier
+}
+
+// TestSignInvitationAndVerify walks the 2.3 construction and verification:
+// SignInvitation produces a detached JWS (empty payload segment) over the
+// RFC 8785 payload, and InvitationSignatureVerifier accepts it — through a
+// URI round trip too, the form an invitee receives.
+func TestSignInvitationAndVerify(t *testing.T) {
+	signer, verifier := invitationTestKey(t)
+	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := inv.Sender + "#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+	if err := SignInvitation(inv, signer, signature.Options{KeyID: kid}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A detached JWS: three segments, the middle one empty.
+	parts := strings.Split(inv.Signature, ".")
+	if len(parts) != 3 || parts[1] != "" || parts[0] == "" || parts[2] == "" {
+		t.Fatalf("signature is not a detached JWS: %q", inv.Signature)
+	}
+	var header map[string]json.RawMessage
+	decoded, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil || json.Unmarshal(decoded, &header) != nil {
+		t.Fatalf("header does not decode: %v", err)
+	}
+	if string(header["b64"]) != "false" || string(header["crit"]) != `["b64"]` {
+		t.Fatalf("header is not the 2.3 form: %s", decoded)
+	}
+
+	if err := verifier.VerifyInvitation(context.Background(), inv); err != nil {
+		t.Fatalf("VerifyInvitation: %v", err)
+	}
+
+	// The form an invitee receives: the URI carries the signed invitation.
+	uri, err := inv.URI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseInvitationURI(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.VerifyInvitation(context.Background(), parsed); err != nil {
+		t.Fatalf("VerifyInvitation through the URI: %v", err)
+	}
+}
+
+func TestSignInvitationRefusesAKidThatDoesNotNameTheSender(t *testing.T) {
+	signer, _ := invitationTestKey(t)
+	inv, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignInvitation(inv, signer, signature.Options{KeyID: "did:key:other#fragment"}); err == nil {
+		t.Fatal("expected an error for a kid that does not name the sender")
+	}
+}
+
+func TestVerifyInvitationRefuses(t *testing.T) {
+	signer, verifier := invitationTestKey(t)
+	base, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No signature at all.
+	if err := verifier.VerifyInvitation(context.Background(), base); err == nil {
+		t.Fatal("expected an error for an unsigned invitation")
+	}
+
+	// A tampered payload: the signature covers a different nonce.
+	signed := *base
+	if err := SignInvitation(&signed, signer, signature.Options{KeyID: signed.Sender + "#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}); err != nil {
+		t.Fatal(err)
+	}
+	tampered := signed
+	tampered.Nonce = "inv-someone-elses"
+	if err := verifier.VerifyInvitation(context.Background(), &tampered); err == nil {
+		t.Fatal("expected an error for a tampered invitation")
+	}
+
+	// A kid that does not name the sender the invitation claims: the same
+	// invitation signed under its real sender, then relabelled.
+	relabelled, err := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignInvitation(relabelled, signer, signature.Options{KeyID: relabelled.Sender + "#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}); err != nil {
+		t.Fatal(err)
+	}
+	relabelled.Sender = "did:key:imposter"
+	if err := verifier.VerifyInvitation(context.Background(), relabelled); err == nil {
+		t.Fatal("expected an error for a kid that does not name the sender")
+	}
+
+	// An x509 sender without its certificate chain (2.3 requires x5c).
+	x509Inv, err := NewInvitation("x509:san:dns:wallet.example.com", "x509:san:dns:wallet.example.com", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignInvitation(x509Inv, signer, signature.Options{KeyID: x509Inv.Sender + "#key-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.VerifyInvitation(context.Background(), x509Inv); err == nil {
+		t.Fatal("expected an error for an x509 sender with no x5c chain")
 	}
 }
 
