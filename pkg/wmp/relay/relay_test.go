@@ -3,21 +3,40 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 )
 
-func TestRegister(t *testing.T) {
-	r := New(Config{RegistrationTTL: 1 * time.Hour})
-
-	params := wmp.RelayRegisterParams{
-		WMP: wmp.Metadata{Version: "0.1", Sender: "x509:san:dns:alice.example.com"},
+// authorizeSender is the doc example's deployment policy: a registration
+// must name the authenticated principal's own identifier.
+func authorizeSender(_ context.Context, p wmp.Principal, params *wmp.RelayRegisterParams) error {
+	if params.WMP.Sender != p.Subject {
+		return fmt.Errorf("%q is not %q's identifier", params.WMP.Sender, p.Subject)
 	}
-	raw, _ := json.Marshal(params)
+	return nil
+}
 
-	result, err := r.HandleMethod(context.Background(), wmp.MethodRelayRegister, raw)
+// registerCtx is the context of a request the transport authenticated as
+// subject — what a secured transport puts there for its dispatch.
+func registerCtx(subject string) context.Context {
+	return wmp.ContextWithPrincipal(context.Background(), wmp.Principal{Subject: subject})
+}
+
+func registerParams(sender string) json.RawMessage {
+	raw, _ := json.Marshal(wmp.RelayRegisterParams{
+		WMP: wmp.Metadata{Version: "0.1", Sender: sender},
+	})
+	return raw
+}
+
+func TestRegister(t *testing.T) {
+	r := New(Config{RegistrationTTL: 1 * time.Hour, AuthorizeRegistration: authorizeSender})
+
+	const alice = "x509:san:dns:alice.example.com"
+	result, err := r.HandleMethod(registerCtx(alice), wmp.MethodRelayRegister, registerParams(alice))
 	if err != nil {
 		t.Fatalf("HandleMethod: %v", err)
 	}
@@ -33,22 +52,54 @@ func TestRegister(t *testing.T) {
 		t.Fatalf("TTL = %d, want 3600", res.TTL)
 	}
 
-	if !r.IsRegistered("x509:san:dns:alice.example.com") {
+	if !r.IsRegistered(alice) {
 		t.Fatal("alice should be registered")
 	}
 }
 
 func TestRegisterRequiresSender(t *testing.T) {
-	r := New(Config{})
+	r := New(Config{AuthorizeRegistration: authorizeSender})
 
-	params := wmp.RelayRegisterParams{
-		WMP: wmp.Metadata{Version: "0.1"},
-	}
-	raw, _ := json.Marshal(params)
-
-	_, err := r.HandleMethod(context.Background(), wmp.MethodRelayRegister, raw)
+	_, err := r.HandleMethod(registerCtx("x509:san:dns:alice.example.com"), wmp.MethodRelayRegister, registerParams(""))
 	if err == nil {
 		t.Fatal("expected error for missing sender")
+	}
+}
+
+// wmp.relay.register answers nothing without an authenticated principal or
+// an authorization policy: the relay routes a participant's messages to the
+// registering connection (wmp-transport 6.5), so a registration the sender
+// cannot prove is refused with -31002.
+func TestRegisterRefused(t *testing.T) {
+	const alice = "x509:san:dns:alice.example.com"
+	for _, c := range []struct {
+		name   string
+		config Config
+		ctx    context.Context
+	}{
+		{"no principal", Config{AuthorizeRegistration: authorizeSender}, context.Background()},
+		{"no policy", Config{}, registerCtx(alice)},
+	} {
+		r := New(c.config)
+		if _, err := r.HandleMethod(c.ctx, wmp.MethodRelayRegister, registerParams(alice)); err == nil {
+			t.Fatalf("%s: no error", c.name)
+		} else if rpcErr, ok := err.(*wmp.RPCError); !ok || rpcErr.Code != wmp.ErrNotAuthorized {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if r.IsRegistered(alice) {
+			t.Fatalf("%s: registered anyway", c.name)
+		}
+	}
+
+	// The policy itself: alice's principal cannot register bob's identifier.
+	r := New(Config{AuthorizeRegistration: authorizeSender})
+	if _, err := r.HandleMethod(registerCtx(alice), wmp.MethodRelayRegister, registerParams("x509:san:dns:bob.example.com")); err == nil {
+		t.Fatal("policy refusal: no error")
+	} else if rpcErr, ok := err.(*wmp.RPCError); !ok || rpcErr.Code != wmp.ErrNotAuthorized {
+		t.Fatalf("policy refusal: %v", err)
+	}
+	if r.IsRegistered("x509:san:dns:bob.example.com") {
+		t.Fatal("registered anyway")
 	}
 }
 
@@ -106,54 +157,51 @@ func TestEnqueueQueueFull(t *testing.T) {
 }
 
 func TestUnregister(t *testing.T) {
-	r := New(Config{})
+	r := New(Config{AuthorizeRegistration: authorizeSender})
 
-	params := wmp.RelayRegisterParams{
-		WMP: wmp.Metadata{Version: "0.1", Sender: "x509:san:dns:alice.example.com"},
+	const alice = "x509:san:dns:alice.example.com"
+	if _, err := r.HandleMethod(registerCtx(alice), wmp.MethodRelayRegister, registerParams(alice)); err != nil {
+		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(params)
 
-	r.HandleMethod(context.Background(), wmp.MethodRelayRegister, raw)
-
-	if !r.IsRegistered("x509:san:dns:alice.example.com") {
+	if !r.IsRegistered(alice) {
 		t.Fatal("should be registered")
 	}
 
-	r.Unregister("x509:san:dns:alice.example.com")
+	r.Unregister(alice)
 
-	if r.IsRegistered("x509:san:dns:alice.example.com") {
+	if r.IsRegistered(alice) {
 		t.Fatal("should not be registered after unregister")
 	}
 }
 
 func TestPurgeExpired(t *testing.T) {
 	r := New(Config{
-		RegistrationTTL: 1 * time.Millisecond,
-		MessageTTL:      1 * time.Millisecond,
+		RegistrationTTL:       1 * time.Millisecond,
+		MessageTTL:            1 * time.Millisecond,
+		AuthorizeRegistration: authorizeSender,
 	})
 
-	participant := "x509:san:dns:alice.example.com"
+	const alice = "x509:san:dns:alice.example.com"
 
 	// Register
-	params := wmp.RelayRegisterParams{
-		WMP: wmp.Metadata{Version: "0.1", Sender: participant},
+	if _, err := r.HandleMethod(registerCtx(alice), wmp.MethodRelayRegister, registerParams(alice)); err != nil {
+		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(params)
-	r.HandleMethod(context.Background(), wmp.MethodRelayRegister, raw)
 
 	// Enqueue a message
-	r.Enqueue(participant, []byte(`{}`))
+	r.Enqueue(alice, []byte(`{}`))
 
 	// Wait for expiry
 	time.Sleep(5 * time.Millisecond)
 
 	r.PurgeExpired()
 
-	if r.IsRegistered(participant) {
+	if r.IsRegistered(alice) {
 		t.Fatal("registration should have expired")
 	}
-	if r.QueueLength(participant) != 0 {
-		t.Fatalf("queue should be empty after purge, got %d", r.QueueLength(participant))
+	if r.QueueLength(alice) != 0 {
+		t.Fatalf("queue should be empty after purge, got %d", r.QueueLength(alice))
 	}
 }
 

@@ -2,15 +2,22 @@
 // for wallet-to-wallet messaging per wmp-transport.md §6.2–6.5.
 //
 // A relay:
-//   - Accepts registrations from wallets via wmp.relay.register
+//   - Accepts registrations from wallets via wmp.relay.register — gated by
+//     Config.AuthorizeRegistration, because §6.5 routes a participant's
+//     messages to the connection that registered it
 //   - Routes incoming session/message traffic to registered wallets
 //   - Queues messages when a registered wallet is offline
+//
+// Registration, queued messages and registrations that expire are retained
+// until PurgeExpired runs; an embedding relay calls it periodically (nothing
+// in this package does), so expired state cannot accumulate without bound.
 //
 // Usage:
 //
 //	r := relay.New(relay.Config{
 //	    MaxQueueSize: 1000,
 //	    MessageTTL:   24 * time.Hour,
+//	    AuthorizeRegistration: authorize, // required: see Config
 //	})
 //	peer.RegisterMethodHandler(wmp.MethodRelayRegister, r)
 package relay
@@ -48,6 +55,27 @@ type Config struct {
 	// OnForward is called when a message is forwarded to a registered peer.
 	// If nil, messages are queued but not actively forwarded.
 	OnForward func(participant string, msg []byte) error
+
+	// AuthorizeRegistration decides whether the principal authenticated on
+	// the request may register the participant that params.WMP.Sender names.
+	// Required: registration is refused with -31002 when it is nil, so a
+	// relay never takes a participant's word for its identity.
+	//
+	// wmp-transport §6.5 registers a participant with an auth object — its
+	// example is a signed_challenge the participant signs — and then routes
+	// that identifier's incoming messages to the registering connection:
+	// authorizing a registration is authorizing the routing. Verify the
+	// params' auth object here (the signature of a signed_challenge, against
+	// the sender's key), or apply the deployment's own policy, for example
+	// that the sender is the principal's own identifier:
+	//
+	//	AuthorizeRegistration: func(_ context.Context, p wmp.Principal, params *wmp.RelayRegisterParams) error {
+	//		if params.WMP.Sender != p.Subject {
+	//			return fmt.Errorf("%q is not %q's identifier", params.WMP.Sender, p.Subject)
+	//		}
+	//		return nil
+	//	}
+	AuthorizeRegistration func(ctx context.Context, principal wmp.Principal, params *wmp.RelayRegisterParams) error
 }
 
 func (c *Config) defaults() {
@@ -71,7 +99,7 @@ type QueuedMessage struct {
 
 // Registration tracks a registered participant.
 type Registration struct {
-	Participant string
+	Participant  string
 	RegisteredAt time.Time
 	ExpiresAt    time.Time
 }
@@ -81,8 +109,8 @@ type Relay struct {
 	config Config
 
 	mu            sync.RWMutex
-	registrations map[string]*Registration          // participant → registration
-	queues        map[string][]*QueuedMessage        // participant → message queue
+	registrations map[string]*Registration    // participant → registration
+	queues        map[string][]*QueuedMessage // participant → message queue
 }
 
 // New creates a new relay with the given configuration.
@@ -100,7 +128,11 @@ func (r *Relay) Methods() []string {
 	return []string{wmp.MethodRelayRegister}
 }
 
-// HandleMethod dispatches wmp.relay.register requests.
+// HandleMethod dispatches wmp.relay.register requests. The request must
+// carry an authenticated principal (an unauthenticated context registers
+// nothing) and Config.AuthorizeRegistration must admit the registration;
+// both are answered with -31002, as must every refusal of a registration
+// the sender cannot prove it owns.
 func (r *Relay) HandleMethod(ctx context.Context, method string, params json.RawMessage) (interface{}, error) {
 	if method != wmp.MethodRelayRegister {
 		return nil, wmp.NewRPCError(wmp.ErrMethodNotFound, json.RawMessage(`"unknown relay method"`))
@@ -113,6 +145,17 @@ func (r *Relay) HandleMethod(ctx context.Context, method string, params json.Raw
 
 	if p.WMP.Sender == "" {
 		return nil, wmp.NewRPCError(wmp.ErrInvalidParams, json.RawMessage(`"sender required"`))
+	}
+
+	principal, ok := wmp.PrincipalFromContext(ctx)
+	if !ok {
+		return nil, wmp.NewRPCError(wmp.ErrNotAuthorized, json.RawMessage(`"relay registration needs an authenticated principal"`))
+	}
+	if r.config.AuthorizeRegistration == nil {
+		return nil, wmp.NewRPCError(wmp.ErrNotAuthorized, json.RawMessage(`"relay registration needs an AuthorizeRegistration policy"`))
+	}
+	if err := r.config.AuthorizeRegistration(ctx, principal, &p); err != nil {
+		return nil, wmp.NewRPCError(wmp.ErrNotAuthorized, map[string]string{"reason": err.Error()})
 	}
 
 	now := time.Now()
@@ -210,6 +253,9 @@ func (r *Relay) Unregister(participant string) {
 }
 
 // PurgeExpired removes expired registrations and expired queued messages.
+// Nothing in this package calls it: an embedding relay runs it periodically
+// (or calls it from its own sweep), so expired registrations and the queues
+// of participants that never come back are not retained forever.
 func (r *Relay) PurgeExpired() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
