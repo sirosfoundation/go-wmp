@@ -167,7 +167,11 @@ func ParseInvitationJSON(data []byte) (*Invitation, error) {
 // Invitation Store
 // --------------------------------------------------------------------------
 
-// InvitationStore tracks issued invitation nonces.
+// InvitationStore tracks issued invitation nonces. A nonce is cleaned up
+// after its expiry (wmp-invitation §2.4): Consume removes an expired nonce
+// it is asked for, but the store keeps every other one until Cleanup runs —
+// an inviter calls Cleanup periodically (nothing else in this library does),
+// so expired nonces are not retained forever.
 type InvitationStore interface {
 	// Put stores a nonce with its expiry. Returns error if the nonce already exists.
 	Put(nonce string, inv *Invitation) error
@@ -178,7 +182,10 @@ type InvitationStore interface {
 	Cleanup() (int, error)
 }
 
-// MemoryInvitationStore is a thread-safe in-memory InvitationStore.
+// MemoryInvitationStore is a thread-safe in-memory InvitationStore. Its
+// expired nonces stay until Consume happens to touch them or Cleanup runs,
+// so an embedder that hands nonces out sweeps it periodically — for example
+// from the same ticker that sweeps its sessions.
 type MemoryInvitationStore struct {
 	mu     sync.Mutex
 	nonces map[string]*Invitation
@@ -236,6 +243,9 @@ func (s *MemoryInvitationStore) Cleanup() (int, error) {
 // or a JSON-RPC-style error code and message on failure.
 // If verifier is non-nil, the invitation's signature is verified before it is
 // accepted; a failed verification is treated the same as an invalid nonce.
+// Validation consumes the nonce it names and touches no other, so the rest
+// stay until the store's Cleanup runs — the embedder's periodic duty (see
+// InvitationStore).
 func ValidateInvitationNonce(ctx context.Context, store InvitationStore, nonce string, verifier InvitationVerifier) (*Invitation, int, string) {
 	if nonce == "" {
 		return nil, ErrNotAuthorized, "missing invitation_nonce"
