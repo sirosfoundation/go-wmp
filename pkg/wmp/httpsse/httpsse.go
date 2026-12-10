@@ -784,6 +784,22 @@ func (h *ServerHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 		sessionID = envelope.Params.WMP.SessionID
 	}
 
+	// A wmp.session.create MUST NOT carry a session ID, in the wmp
+	// metadata object or in the Wmp-Session-Id header (transport section
+	// 4.3.1; wmp-invitation 5.3 names its join session by join_session_id
+	// only): the server assigns the ID, and one that arrives anyway is
+	// refused with -32602 and creates nothing.
+	if sessionID != "" && isSessionCreate(body) {
+		var env struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(body, &env)
+		writeRPCError(w, env.ID, wmp.ErrInvalidParams, map[string]string{
+			"reason": "session id is assigned by the server",
+		})
+		return
+	}
+
 	sess := h.session(sessionID)
 
 	// Dispatch synchronously. The HTTP+SSE transport maps one POST to one

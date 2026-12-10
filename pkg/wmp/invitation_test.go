@@ -314,24 +314,35 @@ func TestMemoryInvitationStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Duplicate put should fail
+	// Duplicate put should fail: a live nonce's name is taken.
 	if err := store.Put(inv.Nonce, inv); err == nil {
 		t.Fatal("duplicate nonce should fail")
 	}
 
-	// Consume
-	got, ok := store.Consume(inv.Nonce)
-	if !ok {
-		t.Fatal("consume should succeed")
-	}
-	if got.Sender != inv.Sender {
-		t.Fatalf("consume returned wrong invitation")
+	// Reserve returns the invitation and holds the nonce (4.2 step 6).
+	got, err := store.Reserve(inv.Nonce)
+	if err != nil || got.Sender != inv.Sender {
+		t.Fatalf("reserve: %v %v", got, err)
 	}
 
-	// Second consume should fail (single-use)
-	_, ok = store.Consume(inv.Nonce)
-	if ok {
-		t.Fatal("second consume should fail")
+	// A concurrent create does not proceed (4.2 step 6: exactly one).
+	if _, err := store.Reserve(inv.Nonce); !errors.Is(err, ErrNonceReserved) {
+		t.Fatalf("second reserve: %v, want ErrNonceReserved", err)
+	}
+
+	// Consume is the spend: the tombstone stays (2.4)...
+	if err := store.Consume(inv.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	// ...so the replay is told from an unknown nonce (5.2).
+	if _, err := store.Reserve(inv.Nonce); !errors.Is(err, ErrNonceConsumed) {
+		t.Fatalf("replay of consumed: %v, want ErrNonceConsumed", err)
+	}
+
+	// Release never resurrects a consumed nonce (5.2, store failure).
+	store.Release(inv.Nonce)
+	if _, err := store.Reserve(inv.Nonce); !errors.Is(err, ErrNonceConsumed) {
+		t.Fatalf("released tombstone: %v, want ErrNonceConsumed", err)
 	}
 }
 
@@ -346,10 +357,12 @@ func TestMemoryInvitationStore_Expired(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Consume expired should fail
-	_, ok := store.Consume(inv.Nonce)
-	if ok {
-		t.Fatal("consume of expired nonce should fail")
+	// An expired nonce is never reserved, and touching it cleans it up (2.4).
+	if _, err := store.Reserve(inv.Nonce); !errors.Is(err, ErrNonceExpired) {
+		t.Fatalf("reserve of expired: %v, want ErrNonceExpired", err)
+	}
+	if _, err := store.Reserve(inv.Nonce); !errors.Is(err, ErrNonceUnknown) {
+		t.Fatalf("expired nonce must be cleaned up: %v, want ErrNonceUnknown", err)
 	}
 }
 
@@ -359,111 +372,135 @@ func TestMemoryInvitationStore_Cleanup(t *testing.T) {
 	// Add expired and valid invitations
 	expired, _ := NewInvitation("x509:san:dns:a.example.com", "did:key:z6MkA", -1*time.Second)
 	valid, _ := NewInvitation("x509:san:dns:b.example.com", "did:key:z6MkB", 5*time.Minute)
-
+	// And a consumed tombstone whose invitation has expired: the tombstone
+	// leaves with Cleanup too (2.4).
+	dead, _ := NewInvitation("x509:san:dns:c.example.com", "did:key:z6MkC", time.Minute)
 	store.Put(expired.Nonce, expired)
 	store.Put(valid.Nonce, valid)
+	if err := store.Put(dead.Nonce, dead); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Reserve(dead.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Consume(dead.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	dead.ExpiresAt = time.Now().Add(-time.Second) // the store holds the same invitation
 
 	count, err := store.Cleanup()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("cleanup should remove 1 expired, got %d", count)
+	if count != 2 {
+		t.Fatalf("cleanup should remove 2 expired (one live, one tombstone), got %d", count)
 	}
 
-	// Valid should still be consumable
-	_, ok := store.Consume(valid.Nonce)
-	if !ok {
+	// Valid should still be reservable
+	if _, err := store.Reserve(valid.Nonce); err != nil {
 		t.Fatal("valid nonce should survive cleanup")
 	}
 }
 
-func TestValidateInvitationNonce(t *testing.T) {
+// A consumed nonce whose invitation is still live keeps its tombstone past
+// Cleanup, and a nonce whose tombstone expired may be re-issued (2.4).
+func TestMemoryInvitationStore_TombstoneLife(t *testing.T) {
+	store := NewMemoryInvitationStore()
+	live, _ := NewInvitation("x509:san:dns:a.example.com", "did:key:z6MkA", time.Minute)
+	if err := store.Put(live.Nonce, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Reserve(live.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Consume(live.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.Cleanup(); n != 0 {
+		t.Fatalf("a live tombstone must not be cleaned up, got %d", n)
+	}
+	if _, err := store.Reserve(live.Nonce); !errors.Is(err, ErrNonceConsumed) {
+		t.Fatalf("live tombstone: %v", err)
+	}
+	if err := store.Put(live.Nonce, live); err == nil {
+		t.Fatal("a live tombstone keeps the name taken")
+	}
+}
+
+func TestStartInvitationCreate(t *testing.T) {
 	store := NewMemoryInvitationStore()
 
 	inv, _ := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkTest", 5*time.Minute)
 	store.Put(inv.Nonce, inv)
 
-	// Valid nonce
-	got, code, _ := ValidateInvitationNonce(context.Background(), store, inv.Nonce, nil)
-	if code != 0 {
-		t.Fatalf("expected success, got error code %d", code)
-	}
-	if got.Sender != inv.Sender {
-		t.Fatalf("wrong invitation returned")
+	// Valid nonce: reserved for the create to settle.
+	got, reservation, rpcErr := StartInvitationCreate(context.Background(), store, inv.Nonce, nil)
+	if rpcErr != nil || got.Sender != inv.Sender || reservation == nil {
+		t.Fatalf("start: %v %v %v", got, reservation, rpcErr)
 	}
 
-	// Replay
-	_, code, msg := ValidateInvitationNonce(context.Background(), store, inv.Nonce, nil)
-	if code != ErrNotAuthorized {
-		t.Fatalf("expected ErrNotAuthorized, got %d", code)
+	// Settling by release keeps the nonce valid (5.2 rule 3).
+	reservation.Release()
+	if _, reservation, rpcErr := StartInvitationCreate(context.Background(), store, inv.Nonce, nil); rpcErr != nil {
+		t.Fatalf("released nonce must be valid again: %v", rpcErr)
+	} else {
+		reservation.Consume()
 	}
-	if msg != "invalid_invitation_nonce" {
-		t.Fatalf("expected invalid_invitation_nonce, got %q", msg)
+
+	// Replay: the tombstone answers invitation_consumed (5.2).
+	_, _, rpcErr = StartInvitationCreate(context.Background(), store, inv.Nonce, nil)
+	if rpcErr == nil || rpcErr.Code != ErrNotAuthorized {
+		t.Fatalf("replay: %v", rpcErr)
+	}
+	if string(rpcErr.Data) != `{"reason":"invitation_consumed"}` {
+		t.Fatalf("replay data: %s", rpcErr.Data)
 	}
 
 	// Empty nonce
-	_, code, _ = ValidateInvitationNonce(context.Background(), store, "", nil)
-	if code != ErrNotAuthorized {
-		t.Fatal("empty nonce should fail")
+	if _, _, rpcErr := StartInvitationCreate(context.Background(), store, "", nil); rpcErr == nil || rpcErr.Code != ErrNotAuthorized {
+		t.Fatalf("empty nonce: %v", rpcErr)
+	}
+
+	// Unknown nonce
+	if _, _, rpcErr := StartInvitationCreate(context.Background(), store, "never-issued", nil); rpcErr == nil || string(rpcErr.Data) != `{"reason":"invalid_invitation_nonce"}` {
+		t.Fatalf("unknown nonce: %v", rpcErr)
 	}
 }
 
-func TestValidateInvitationNonce_Expired(t *testing.T) {
-	// Use a store that returns the expired invitation without deleting it,
-	// so ValidateInvitationNonce reaches the explicit expiry check.
-	store := &staticInvitationStore{
-		inv: &Invitation{
-			Provider:  "x509:san:dns:wallet.example.com",
-			Sender:    "did:key:z6MkTest",
-			Nonce:     "expired-nonce",
-			ExpiresAt: time.Now().Add(-time.Second),
-		},
+func TestStartInvitationCreate_Expired(t *testing.T) {
+	store := NewMemoryInvitationStore()
+	inv, _ := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkTest", -1*time.Second)
+	if err := store.Put(inv.Nonce, inv); err != nil {
+		t.Fatal(err)
 	}
-
-	_, code, msg := ValidateInvitationNonce(context.Background(), store, "expired-nonce", nil)
-	if code != ErrNotAuthorized {
-		t.Fatalf("expected ErrNotAuthorized, got %d", code)
-	}
-	if msg != "invitation expired" {
-		t.Fatalf("expected expired message, got %q", msg)
+	_, _, rpcErr := StartInvitationCreate(context.Background(), store, inv.Nonce, nil)
+	if rpcErr == nil || rpcErr.Code != ErrNotAuthorized || string(rpcErr.Data) != `{"reason":"invitation_expired"}` {
+		t.Fatalf("expired nonce: %v", rpcErr)
 	}
 }
 
-type staticInvitationStore struct {
-	inv *Invitation
-}
-
-func (s *staticInvitationStore) Put(_ string, _ *Invitation) error { return nil }
-func (s *staticInvitationStore) Consume(_ string) (*Invitation, bool) {
-	return s.inv, s.inv != nil
-}
-func (s *staticInvitationStore) Cleanup() (int, error) { return 0, nil }
-
-func TestValidateInvitationNonce_Verifier(t *testing.T) {
+func TestStartInvitationNonce_Verifier(t *testing.T) {
 	store := NewMemoryInvitationStore()
 	inv, _ := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkTest", 5*time.Minute)
 	store.Put(inv.Nonce, inv)
 
 	verifier := &mockVerifier{err: nil}
-	got, code, _ := ValidateInvitationNonce(context.Background(), store, inv.Nonce, verifier)
-	if code != 0 {
-		t.Fatalf("expected success with verifier, got %d", code)
-	}
-	if got.Nonce != inv.Nonce {
-		t.Fatal("wrong invitation returned")
+	got, _, rpcErr := StartInvitationCreate(context.Background(), store, inv.Nonce, verifier)
+	if rpcErr != nil || got.Nonce != inv.Nonce {
+		t.Fatalf("start with verifier: %v %v", got, rpcErr)
 	}
 
-	// Put a fresh invitation and reject verification.
+	// A failed verification consumes the nonce and refuses with its own
+	// reason (rule 2).
 	inv2, _ := NewInvitation("x509:san:dns:wallet.example.com", "did:key:z6MkTest", 5*time.Minute)
 	store.Put(inv2.Nonce, inv2)
 	reject := &mockVerifier{err: errors.New("bad sig")}
-	_, code, msg := ValidateInvitationNonce(context.Background(), store, inv2.Nonce, reject)
-	if code != ErrNotAuthorized {
-		t.Fatalf("expected ErrNotAuthorized, got %d", code)
+	_, _, rpcErr = StartInvitationCreate(context.Background(), store, inv2.Nonce, reject)
+	if rpcErr == nil || rpcErr.Code != ErrNotAuthorized || string(rpcErr.Data) != `{"reason":"invalid_invitation_nonce"}` {
+		t.Fatalf("verification failure: %v", rpcErr)
 	}
-	if msg != "invitation signature verification failed" {
-		t.Fatalf("expected verification failure message, got %q", msg)
+	if _, err := store.Reserve(inv2.Nonce); !errors.Is(err, ErrNonceConsumed) {
+		t.Fatalf("a failed verification must spend the nonce: %v", err)
 	}
 }
 
