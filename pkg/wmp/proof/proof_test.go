@@ -87,7 +87,7 @@ func newFixture(t *testing.T, curve elliptic.Curve) *fixture {
 	return &fixture{
 		pki:      p,
 		creator:  &Creator{Signer: signer, Chain: []*x509.Certificate{p.leaf(t, &key.PublicKey, "https://wallet.example.com"), p.ca}, Now: fixedNow},
-		verifier: &Verifier{Roots: p.roots, Now: fixedNow},
+		verifier: &Verifier{Roots: p.roots, Now: fixedNow, Replay: NewMemoryReplayCache()},
 		req:      Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"},
 		want:     Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"},
 	}
@@ -168,7 +168,7 @@ func TestRoundTripKid(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, _ := NewSigner(priv)
 	c := &Creator{Signer: signer, KeyID: "did:web:wallet.example.com#key-1", Now: fixedNow}
-	v := &Verifier{Now: fixedNow, ResolveKey: func(kid string) (crypto.PublicKey, error) {
+	v := &Verifier{Now: fixedNow, Replay: NewMemoryReplayCache(), ResolveKey: func(kid string) (crypto.PublicKey, error) {
 		if kid != "did:web:wallet.example.com#key-1" {
 			return nil, errors.New("unknown")
 		}
@@ -292,17 +292,20 @@ func TestReplayIsRefused(t *testing.T) {
 func TestReplayCacheForgetsExpiredEntries(t *testing.T) {
 	now := epoch
 	m := &memoryReplay{seen: map[string]time.Time{}, now: func() time.Time { return now }}
-	if m.Seen("a", epoch.Add(time.Minute)) || !m.Seen("a", epoch.Add(time.Minute)) {
-		t.Fatal("first use must pass and second must not")
+	if first, _ := m.Seen("a", epoch.Add(time.Minute)); first {
+		t.Fatal("first use must pass")
+	}
+	if second, _ := m.Seen("a", epoch.Add(time.Minute)); !second {
+		t.Fatal("second use must not pass")
 	}
 	// Between sweeps an expired entry is still not a replay.
 	m.seen["c"] = epoch.Add(500 * time.Millisecond)
 	now = epoch.Add(500 * time.Millisecond)
-	if m.Seen("c", now.Add(time.Minute)) {
+	if seen, _ := m.Seen("c", now.Add(time.Minute)); seen {
 		t.Fatal("an expired entry was reported as seen")
 	}
 	now = epoch.Add(time.Minute)
-	if m.Seen("b", now.Add(time.Minute)); len(m.seen) != 2 {
+	if _, _ = m.Seen("b", now.Add(time.Minute)); len(m.seen) != 2 {
 		t.Fatalf("expired entry kept: %v", m.seen)
 	}
 }
@@ -574,7 +577,7 @@ func TestVerifiesAProofMadeByWmpJS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &Verifier{Now: fixedNow, ResolveKey: func(string) (crypto.PublicKey, error) { return pub, nil }}
+	v := &Verifier{Now: fixedNow, Replay: NewMemoryReplayCache(), ResolveKey: func(string) (crypto.PublicKey, error) { return pub, nil }}
 	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 	p, err := v.Verify(jsProof, want)
 	if err != nil {
@@ -694,7 +697,7 @@ func TestRoundTripEd448Proof(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &Creator{Signer: signer, KeyID: "did:web:wallet.example.com#ed448", Now: fixedNow}
-	v := &Verifier{Now: fixedNow, ResolveKey: func(kid string) (crypto.PublicKey, error) {
+	v := &Verifier{Now: fixedNow, Replay: NewMemoryReplayCache(), ResolveKey: func(kid string) (crypto.PublicKey, error) {
 		if kid != c.KeyID {
 			return nil, errors.New("unknown")
 		}
@@ -736,7 +739,7 @@ func TestRoundTripMLDSAProof(t *testing.T) {
 				Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
 				Now:    fixedNow,
 			}
-			v := &Verifier{Roots: p.roots, Now: fixedNow}
+			v := &Verifier{Roots: p.roots, Now: fixedNow, Replay: NewMemoryReplayCache()}
 			req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 			want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 			got, err := v.Verify(mustProof(t, c, req), want)
@@ -766,7 +769,7 @@ func TestVerifyRefusesTheWrongAlgorithmForKey(t *testing.T) {
 		Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
 		Now:    fixedNow,
 	}
-	v := &Verifier{Roots: p.roots, Now: fixedNow}
+	v := &Verifier{Roots: p.roots, Now: fixedNow, Replay: NewMemoryReplayCache()}
 	req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 	compact := mustProof(t, c, req)
@@ -804,7 +807,7 @@ func TestDefaultAlgorithmsFailClosed(t *testing.T) {
 		Chain:  []*x509.Certificate{p.leaf(t, priv.Public(), "https://wallet.example.com"), p.ca},
 		Now:    fixedNow,
 	}
-	v := &Verifier{Roots: p.roots, Now: fixedNow}
+	v := &Verifier{Roots: p.roots, Now: fixedNow, Replay: NewMemoryReplayCache()}
 	req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 	want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 	for _, alg := range []string{"ES256K", "RS256", "ESB256", "ML-DSA", "Ed448ph"} {
@@ -836,7 +839,7 @@ func TestVerifyRefusesATypedNilResolvedKey(t *testing.T) {
 		"a zero Ed448 key":       ed448.PublicKey{},
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := &Verifier{Now: fixedNow, ResolveKey: func(string) (crypto.PublicKey, error) { return key, nil }}
+			v := &Verifier{Now: fixedNow, Replay: NewMemoryReplayCache(), ResolveKey: func(string) (crypto.PublicKey, error) { return key, nil }}
 			req := Request{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 			want := Expect{Method: "POST", URL: "https://relay.example.com/wmp", SessionID: "ses-a1b2c3d4"}
 			if _, err := v.Verify(mustProof(t, c, req), want); !errors.Is(err, ErrInvalid) {

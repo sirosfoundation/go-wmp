@@ -2,6 +2,7 @@ package httpsse
 
 import (
 	"crypto/subtle"
+	"errors"
 	"net/http"
 
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
@@ -50,7 +51,12 @@ type proofKey struct{}
 // proofState is what serveSecured learned about the proof of a request.
 type proofState struct {
 	presented bool
-	sessionID string // the verified "sid"; empty when the proof has none
+	// unavailable says the proof could not be checked: the jti replay
+	// cache could not be consulted (WMP Core 4.4.8). The request is
+	// answered 503, never 401 — the proof is not wrong, the receiver
+	// cannot check it, and it is not accepted unchecked.
+	unavailable bool
+	sessionID   string // the verified "sid"; empty when the proof has none
 }
 
 // authenticate verifies the proof of r, if it carries one. ok is false when
@@ -69,6 +75,11 @@ func (c *ProofConfig) authenticate(r *http.Request) (wmp.Principal, proofState, 
 	}
 	verified, err := c.Verifier.VerifyRequest(r, url, "")
 	if err != nil {
+		if errors.Is(err, proof.ErrCacheUnavailable) {
+			// The jti replay cache could not be consulted (WMP Core
+			// 4.4.8): answered 503, the proof not accepted unchecked.
+			state.unavailable = true
+		}
 		return wmp.Principal{}, state, false
 	}
 	p, err := c.Principal(verified)

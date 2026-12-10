@@ -73,6 +73,9 @@ type securedState struct {
 	cfg   ServerConfig
 	store wmp.SessionStore
 
+	// tickets holds the issued event-stream tickets (wmp-transport 4.3.1).
+	tickets *ticketBox
+
 	stop     chan struct{}
 	sweepWG  sync.WaitGroup
 	inflight sync.WaitGroup
@@ -116,7 +119,7 @@ func NewSecuredServerHandler(cfg ServerConfig) *ServerHandler {
 	h := &ServerHandler{
 		sessions: make(map[string]*serverSession),
 		trackers: make(map[string]*flowTracker),
-		secured:  &securedState{cfg: cfg, store: cfg.Service.Store(), stop: make(chan struct{}), building: make(map[string]*build)},
+		secured:  &securedState{cfg: cfg, store: cfg.Service.Store(), tickets: newTicketBox(), stop: make(chan struct{}), building: make(map[string]*build)},
 	}
 	if cfg.SweepInterval > 0 {
 		h.secured.sweepWG.Add(1)
@@ -134,9 +137,23 @@ func (h *ServerHandler) WithPrincipal(p wmp.Principal) http.Handler {
 }
 
 func (h *ServerHandler) serveSecured(w http.ResponseWriter, r *http.Request) {
+	// The ticket-authenticated event stream (wmp-transport 4.3.1): a
+	// browser EventSource can set no Authorization header, so a GET that
+	// presents a ticket is authenticated by the ticket itself, not by the
+	// principal paths. A GET that presents none falls through to the
+	// ordinary authentication of the events route.
+	if r.Method == http.MethodGet && r.URL.Path == eventsStreamPath && r.URL.Query().Get("ticket") != "" {
+		h.streamByTicket(w, r)
+		return
+	}
 	if pc := h.secured.cfg.Proof; pc != nil {
 		if p, bound, ok := pc.authenticate(r); ok {
 			h.ServeAuthenticated(w, r.WithContext(context.WithValue(r.Context(), proofKey{}, bound)), p)
+			return
+		} else if bound.unavailable {
+			// The jti replay cache could not be consulted (WMP Core
+			// 4.4.8, replay cache): 503, never accepted unchecked.
+			http.Error(w, "replay cache unavailable", http.StatusServiceUnavailable)
 			return
 		} else if bound.presented {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -180,6 +197,13 @@ func (h *ServerHandler) ServeAuthenticated(w http.ResponseWriter, r *http.Reques
 
 	switch r.Method {
 	case http.MethodPost:
+		if r.URL.Path == eventsTicketPath {
+			// The ticket mint (wmp-transport 4.3.1): authenticated like
+			// any other request; the ticket it issues is what the
+			// stream GET redeems.
+			h.issueTicket(w, r, p)
+			return
+		}
 		h.postSecured(w, r, p)
 	case http.MethodGet:
 		h.getSecured(w, r, p)

@@ -28,6 +28,13 @@ import (
 // not pass. A server answers such a request with 401.
 var ErrInvalid = errors.New("proof: invalid proof")
 
+// ErrCacheUnavailable is wrapped by the error Verify returns when the jti
+// replay cache could not be consulted (WMP Core 4.4.8, replay cache: "a
+// receiver whose cache is unavailable refuses the request with HTTP 503 and
+// does not accept the proof unchecked"). A server answers it with 503, not
+// 401: the proof is not wrong, the receiver cannot check it.
+var ErrCacheUnavailable = errors.New("proof: replay cache unavailable")
+
 func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
@@ -54,11 +61,21 @@ type Proof struct {
 }
 
 // ReplayCache remembers proof identifiers for as long as a proof stays
-// inside the clock-skew window.
+// inside the clock-skew window. It is mandatory (WMP Core 4.4.8: a receiver
+// MUST reject a jti it has already accepted): a Verifier without one
+// refuses every proof, and a cache whose consultation fails refuses the
+// request too (ErrCacheUnavailable, answered 503).
+//
+// The cache must live in the store shared by every instance that serves
+// the session, so that a replay to another instance is detected; an entry
+// is kept for twice the clock-skew tolerance (the verifier passes that
+// expiry with each key).
 type ReplayCache interface {
 	// Seen records key until expires and reports whether it was already
-	// recorded and has not expired.
-	Seen(key string, expires time.Time) bool
+	// recorded and has not expired. An error means the cache could not be
+	// consulted — the caller refuses the request (503) and does not accept
+	// the proof unchecked.
+	Seen(key string, expires time.Time) (replayed bool, err error)
 }
 
 // Verifier checks proofs. The zero value refuses every proof: set Roots to
@@ -66,7 +83,19 @@ type ReplayCache interface {
 type Verifier struct {
 	// Roots are the trust anchors of "x5c" chains. A proof with a chain is
 	// refused when Roots is nil.
+	//
+	// Roots alone lets every anchor vouch for every identifier — the
+	// deliberate stance a deployment states in its configuration and
+	// documentation (WMP Core 8.2.2). Anchors, when set, replaces it with
+	// the per-anchor rule: each anchor vouches only for the identifiers
+	// its entries list, and one with no entries vouches for nothing.
 	Roots *x509.CertPool
+	// Anchors are the trust anchors of "x5c" chains, each with the
+	// identifiers it may vouch for (WMP Core 8.2.2). Set for the
+	// per-anchor rule; Roots is then ignored. The anchor that vouches for
+	// a chain is the one whose root verifies it: the leaf's identifier
+	// must be inside that anchor's entries.
+	Anchors []Anchor
 	// KeyUsages are the extended key usages a leaf certificate must allow.
 	// Default: any.
 	KeyUsages []x509.ExtKeyUsage
@@ -80,11 +109,23 @@ type Verifier struct {
 	Algorithms []string
 	// Skew is the clock-skew tolerance on "iat". Default DefaultSkew.
 	Skew time.Duration
-	// Replay detects a proof presented twice. Nil disables the check.
+	// Replay detects a proof presented twice. Mandatory (WMP Core 4.4.8):
+	// a nil cache refuses every proof — a receiver without a jti cache
+	// cannot accept one unchecked.
 	Replay ReplayCache
+	// MaxChainLen bounds the length of an "x5c" chain (WMP Core 4.4.8:
+	// the receiver MUST bound it; it accepts chains of up to
+	// DefaultMaxChainLen certificates, leaf first, and MAY accept more by
+	// raising this; a longer chain is refused as any failed check).
+	// Zero means DefaultMaxChainLen.
+	MaxChainLen int
 	// Now returns the current time. Default time.Now.
 	Now func() time.Time
 }
+
+// DefaultMaxChainLen is the "x5c" bound a receiver must at least accept
+// (WMP Core 4.4.8, chain length): chains of up to 4 certificates.
+const DefaultMaxChainLen = 4
 
 // Expect is what a proof must be bound to.
 type Expect struct {
@@ -155,12 +196,31 @@ func (v *Verifier) Verify(compact string, want Expect) (*Proof, error) {
 		return nil, invalid("iat outside the clock-skew tolerance")
 	}
 	if len(p.Chain) > 0 {
+		max := v.MaxChainLen
+		if max <= 0 {
+			max = DefaultMaxChainLen
+		}
+		if len(p.Chain) > max {
+			// The receiver bounds the chain (WMP Core 4.4.8, chain
+			// length): longer than it accepts is a failed check.
+			return nil, invalid("x5c chain of %d exceeds the bound of %d", len(p.Chain), max)
+		}
 		if err := v.verifyChain(p.Chain, now); err != nil {
 			return nil, err
 		}
 	}
-	// Last, so that only an otherwise valid proof consumes its jti.
-	if v.Replay != nil && v.Replay.Seen(p.SessionID+"\x00"+p.ID, issued.Add(2*skew)) {
+	// Last, so that only an otherwise valid proof consumes its jti. The
+	// cache is mandatory (WMP Core 4.4.8): without one no proof passes,
+	// and one that cannot be consulted refuses the request (503), the
+	// proof unchecked.
+	if v.Replay == nil {
+		return nil, invalid("no jti replay cache configured")
+	}
+	replayed, err := v.Replay.Seen(p.SessionID+"\x00"+p.ID, issued.Add(2*skew))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCacheUnavailable, err)
+	}
+	if replayed {
 		return nil, invalid("jti was already used")
 	}
 	return p, nil
@@ -289,7 +349,9 @@ func (v *Verifier) parseHeader(raw []byte) (*Proof, error) {
 		if p.Chain, err = parseChain(members["x5c"]); err != nil {
 			return nil, err
 		}
-		if v.Roots == nil {
+		if v.Roots == nil && len(v.Anchors) == 0 {
+			// No verifier configured for the type means refuse (WMP Core
+			// 8.2.1): an x5c proof with no anchors configured to vouch.
 			return nil, invalid("x5c proofs are not accepted")
 		}
 		p.Key = p.Chain[0].PublicKey
@@ -338,12 +400,57 @@ func (v *Verifier) verifyChain(chain []*x509.Certificate, now time.Time) error {
 	if usages == nil {
 		usages = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
 	}
+	if len(v.Anchors) > 0 {
+		// The per-anchor rule of WMP Core 8.2.2: the anchor that vouches
+		// for the chain is the one whose root verifies it, and the leaf's
+		// identifier must be inside that anchor's entries. An anchor with
+		// no entries vouches for nothing.
+		var lastErr error
+		for _, a := range v.Anchors {
+			verified, err := chain[0].Verify(x509.VerifyOptions{
+				Roots: a.Roots, Intermediates: inter, CurrentTime: now, KeyUsages: usages,
+			})
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			// The anchor that vouches: its entries admit the leaf's
+			// identifiers (8.2.2).
+			leaf := identifiersOf(chain[0])
+			if len(leaf) == 0 {
+				return invalid("the leaf certificate names no identifier")
+			}
+			for _, id := range leaf {
+				if !a.Identifiers.VouchesFor(id) {
+					return invalid("identifier %q is outside what its anchor may vouch for", id)
+				}
+			}
+			_ = verified
+			return nil
+		}
+		return invalid("certificate chain: %v", lastErr)
+	}
 	if _, err := chain[0].Verify(x509.VerifyOptions{
 		Roots: v.Roots, Intermediates: inter, CurrentTime: now, KeyUsages: usages,
 	}); err != nil {
 		return invalid("certificate chain: %v", err)
 	}
 	return nil
+}
+
+// identifiersOf returns the WMP participant identifiers a certificate's
+// subject alternative names spell: DNS names as x509:san:dns:<name> (the
+// form WMP Core 7.4 and 8.2.2's DNS entries share), and URIs as
+// x509:san:uri:<uri>.
+func identifiersOf(cert *x509.Certificate) []string {
+	var out []string
+	for _, dns := range cert.DNSNames {
+		out = append(out, "x509:san:dns:"+dns)
+	}
+	for _, uri := range cert.URIs {
+		out = append(out, "x509:san:uri:"+uri.String())
+	}
+	return out
 }
 
 func parseClaims(raw []byte) (Claims, error) {
@@ -537,7 +644,7 @@ func NewMemoryReplayCache() ReplayCache {
 	return &memoryReplay{seen: map[string]time.Time{}, now: time.Now}
 }
 
-func (m *memoryReplay) Seen(key string, expires time.Time) bool {
+func (m *memoryReplay) Seen(key string, expires time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -550,10 +657,10 @@ func (m *memoryReplay) Seen(key string, expires time.Time) bool {
 		m.sweep = now.Add(replaySweepInterval)
 	}
 	if exp, ok := m.seen[key]; ok && exp.After(now) {
-		return true
+		return true, nil
 	}
 	m.seen[key] = expires
-	return false
+	return false, nil
 }
 
 // VerifySignature checks a JWS signature over input under the rules

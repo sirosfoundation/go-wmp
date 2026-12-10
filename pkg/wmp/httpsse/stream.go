@@ -527,6 +527,14 @@ func cursor(r *http.Request) string {
 
 // streamSecured serves one event stream of a secured session.
 func (h *ServerHandler) streamSecured(w http.ResponseWriter, r *http.Request, sess *serverSession) {
+	h.serveStream(w, r, sess, cursor(r))
+}
+
+// serveStream opens one event stream of sess, replaying from cur (the
+// Last-Event-ID or last_event_id the client sent, or — for the
+// ticket-authenticated stream of transport 4.3.1 — the cursor the ticket
+// was issued for).
+func (h *ServerHandler) serveStream(w http.ResponseWriter, r *http.Request, sess *serverSession, cur string) {
 	cfg := h.secured.cfg.Stream
 	rc := http.NewResponseController(w)
 	flusher, ok := w.(http.Flusher)
@@ -535,7 +543,7 @@ func (h *ServerHandler) streamSecured(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	guard := &deadlineGuard{set: rc.SetWriteDeadline}
-	ch, replay, status := attach(sess, cursor(r), cfg.ClientBuffer, guard.kill)
+	ch, replay, status := attach(sess, cur, cfg.ClientBuffer, guard.kill)
 	if status != 0 {
 		if status == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "1")
