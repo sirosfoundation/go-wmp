@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -892,8 +893,13 @@ func TestBeginStartReplacementRules(t *testing.T) {
 	if begin(r, "p1", "ses-2") {
 		t.Error("another session replaced an ordinary handler's flow")
 	}
-	if !begin(r, "p1", "ses-1") {
-		t.Error("the same session could not restart an ordinary handler's flow")
+	// Core 6.1 (spec #83): a flow_id already used in the session, live or
+	// ended, is never restarted — not even by the same session.
+	if begin(r, "p1", "ses-1") {
+		t.Error("the same session restarted an ordinary handler's live flow")
+	}
+	if r.usedFlows["ses-1"]["p1"] != true {
+		t.Error("the ordinary handler's flow id was not remembered as used")
 	}
 }
 
@@ -918,8 +924,13 @@ func TestRouteInUseIsKeptUntilTheDispatchIsDone(t *testing.T) {
 		t.Error("the ID was reused under a dispatch that is still using the route")
 	}
 	r.done("f", gen)
-	if !begin(r, "f", "ses-1") {
-		t.Error("the ID stayed taken after the last dispatch finished")
+	// The route is gone, but the ID stays the session's, live or ended
+	// (Core 6.1, spec #83): no start ever retakes it.
+	if begin(r, "f", "ses-1") {
+		t.Error("an ended flow's ID was retaken by a start")
+	}
+	if r.usedFlows["ses-1"]["f"] != true {
+		t.Error("the ID was not remembered as used")
 	}
 }
 
@@ -1499,7 +1510,11 @@ func TestStartOfAnOwnedFlowIDIsRefusedExceptTheSameStartAgain(t *testing.T) {
 	}
 }
 
-func TestFlowIDIsReusableAfterTheFlowEnds(t *testing.T) {
+// A flow_id is the session's for good: a start whose id was already used
+// in the session, live or ended, is refused with -31006
+// {"reason":"flow_id_in_use","retryable":false} and the existing flow is
+// untouched (WMP Core 6.1, spec #83; vector error-flow-start-id-in-use).
+func TestFlowIDIsNotReusableAfterTheFlowEnds(t *testing.T) {
 	r := newSubFlowRig(t)
 	r.setParent(func(ctx context.Context, fc *FlowContext) error { return nil })
 	r.startParent(t, "flow-p")
@@ -1507,7 +1522,20 @@ func TestFlowIDIsReusableAfterTheFlowEnds(t *testing.T) {
 		_, owned := r.orch.registry.lookupFlowOwner("flow-p")
 		return !owned
 	})
-	r.startParent(t, "flow-p")
+	var rpcErr *RPCError
+	err := r.wallet.Call(r.ctx, MethodFlowStart, &FlowStartParams{FlowType: "parent", FlowID: "flow-p"}, nil)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrFlowError {
+		t.Fatalf("restart of an ended flow: err = %v, want -31006", err)
+	}
+	var data struct {
+		Reason    string `json:"reason"`
+		Retryable bool   `json:"retryable"`
+	}
+	if json.Unmarshal(rpcErr.Data, &data) != nil || data.Reason != "flow_id_in_use" || data.Retryable {
+		t.Fatalf("data = %s, want flow_id_in_use, retryable false", rpcErr.Data)
+	}
+	// A fresh id starts clean.
+	r.startParent(t, "flow-q")
 }
 
 func TestTerminalNotificationEndsTheFlowContext(t *testing.T) {
@@ -1651,13 +1679,20 @@ func TestShortLivedFlowLeavesNoStaleRoute(t *testing.T) {
 	if err := r.orch.Use(quick); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ { // the second start proves the ID was not left owned
-		if err := r.wallet.Call(r.ctx, MethodFlowStart, &FlowStartParams{FlowType: "quick", FlowID: "q1"}, nil); err != nil {
+	for i := 0; i < 2; i++ { // each start proves the ID was not left owned
+		id := fmt.Sprintf("q%d", i)
+		if err := r.wallet.Call(r.ctx, MethodFlowStart, &FlowStartParams{FlowType: "quick", FlowID: id}, nil); err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
-		if _, owned := r.orch.registry.lookupFlowOwner("q1"); owned {
+		if _, owned := r.orch.registry.lookupFlowOwner(id); owned {
 			t.Fatalf("start %d left a stale route to an ended flow", i)
 		}
+	}
+	// An id the session already used is refused, ended or not (Core 6.1).
+	var rpcErr *RPCError
+	err := r.wallet.Call(r.ctx, MethodFlowStart, &FlowStartParams{FlowType: "quick", FlowID: "q0"}, nil)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrFlowError {
+		t.Fatalf("reuse of a used id: err = %v, want -31006", err)
 	}
 }
 
@@ -1688,11 +1723,13 @@ func TestCancelledFlowIDStaysReservedUntilItsWorkerExits(t *testing.T) {
 	}
 	close(release) // the worker exits and releases exactly its own route
 	waitFor(t, func() bool { _, owned := r.orch.registry.lookupFlowOwner("flow-p"); return !owned })
-	r.startParent(t, "flow-p")
+	// The id stays the session's, ended or not (Core 6.1, spec #83): only
+	// a fresh id starts the next flow.
+	r.startParent(t, "flow-p2")
 	if r.profile.ActiveFlows() != 1 {
-		t.Errorf("active = %d, want the replacement only", r.profile.ActiveFlows())
+		t.Errorf("active = %d, want the new flow only", r.profile.ActiveFlows())
 	}
-	r.profile.CancelFlow("flow-p")
+	r.profile.CancelFlow("flow-p2")
 }
 
 // slowCancelProfile blocks inside HandleCancel, the window in which the flow's
@@ -1735,15 +1772,16 @@ func TestCancelKeepsTheFlowIDReservedWhileItIsStopped(t *testing.T) {
 	if err := <-cancelDone; err != nil {
 		t.Fatal(err)
 	}
-	// Now the ID is free (once the cancelled worker has exited) and a new flow
-	// is not touched by the finished cancel.
+	// The cancelled worker has exited: the id stays the session's, ended or
+	// not (Core 6.1, spec #83), and a fresh id starts the next flow, which
+	// the finished cancel does not touch.
 	waitFor(t, func() bool { _, owned := r.orch.registry.lookupFlowOwner("flow-p"); return !owned })
-	r.startParent(t, "flow-p")
+	r.startParent(t, "flow-p2")
 	time.Sleep(100 * time.Millisecond)
 	if r.profile.ActiveFlows() != 1 {
 		t.Fatalf("active = %d, want the new flow", r.profile.ActiveFlows())
 	}
-	r.profile.CancelFlow("flow-p")
+	r.profile.CancelFlow("flow-p2")
 }
 
 func TestChildRoutingIsPerPeer(t *testing.T) {
@@ -2033,7 +2071,9 @@ func (*terminalProfile) HandleProgress(context.Context, *FlowProgressParams) {}
 func (*terminalProfile) HandleComplete(context.Context, *FlowCompleteParams) {}
 func (*terminalProfile) HandleError(context.Context, *FlowErrorParams)       {}
 
-func TestOrdinaryHandlerFlowCanBeRestartedBySameSessionOnly(t *testing.T) {
+// A used flow_id is refused to everyone, the same session included (WMP
+// Core 6.1, spec #83: live or ended, the id is never restarted).
+func TestOrdinaryHandlerFlowIDIsNeverRestarted(t *testing.T) {
 	r := newSubFlowRig(t)
 	tp := &terminalProfile{}
 	if err := r.orch.Use(tp); err != nil {
@@ -2045,15 +2085,14 @@ func TestOrdinaryHandlerFlowCanBeRestartedBySameSessionOnly(t *testing.T) {
 	if err := start("ses-1"); err != nil {
 		t.Fatal(err)
 	}
-	// An ordinary handler's flow ends without the Peer being told (it
-	// completes through its own PeerContext): the same session may start it
-	// again, another session may not take it over.
-	if err := start("ses-1"); err != nil {
-		t.Fatalf("restart by the same session: %v", err)
-	}
 	var rpcErr *RPCError
-	if err := start("ses-evil"); !errors.As(err, &rpcErr) || rpcErr.Code != ErrFlowError {
-		t.Fatalf("takeover by another session: err = %v, want -31006", err)
+	for _, session := range []string{"ses-1", "ses-evil"} {
+		if err := start(session); !errors.As(err, &rpcErr) || rpcErr.Code != ErrFlowError {
+			t.Fatalf("restart by %s: err = %v, want -31006", session, err)
+		}
+	}
+	if _, owned := r.orch.registry.lookupFlowOwner("t1"); !owned {
+		t.Fatal("a refused restart touched the flow that holds the id")
 	}
 }
 
@@ -2084,8 +2123,16 @@ func TestStartWithoutSessionIsBoundToThePeersDefaultSession(t *testing.T) {
 	if err := peer.Use(profile); err != nil {
 		t.Fatal(err)
 	}
-	// No wmp.session_id, no session store: the flow is still the default session's.
+	// No wmp.session_id: the start is not run at all (Core 3.2, spec #80) —
+	// the responder does not choose a session for it, not even its own
+	// default.
 	start := `{"jsonrpc":"2.0","id":"1","method":"wmp.flow.start","params":{"wmp":{"version":"0.1"},"flow_type":"parent","flow_id":"fp"}}`
+	if resp, err := peer.HandleRequestSync(context.Background(), []byte(start)); err != nil || !strings.Contains(string(resp), "-32602") {
+		t.Fatalf("a start naming no session: %s, %v", resp, err)
+	}
+	// A named session the store cannot resolve is the session the flow is
+	// the default-session binding's business for.
+	start = `{"jsonrpc":"2.0","id":"1","method":"wmp.flow.start","params":{"wmp":{"version":"0.1","session_id":"ses-1"},"flow_type":"parent","flow_id":"fp"}}`
 	if resp, err := peer.HandleRequestSync(context.Background(), []byte(start)); err != nil || strings.Contains(string(resp), `"error"`) {
 		t.Fatalf("start: %s, %v", resp, err)
 	}
@@ -2112,10 +2159,16 @@ func TestMessageForAnOlderInstanceNeverReachesTheReplacement(t *testing.T) {
 	old, _ := r.orch.registry.lookupFlow("flow-p")
 	r.profile.CancelFlow("flow-p")
 	waitFor(t, func() bool { _, owned := r.orch.registry.lookupFlowOwner("flow-p"); return !owned })
-	r.startParent(t, "flow-p") // the replacement, a new generation
+	// The id stays the session's (Core 6.1, spec #83): what retakes it is
+	// the orchestrator's own claim, a new generation under the id.
+	release, ok := r.orch.registry.claimFlow("flow-p", "ses-1", r.profile)
+	if !ok {
+		t.Fatal("the claim could not retake the id")
+	}
+	defer release()
 	cur, _ := r.orch.registry.lookupFlow("flow-p")
 	if cur.gen == old.gen {
-		t.Fatal("a reused flow_id kept its generation")
+		t.Fatal("a retaken flow_id kept its generation")
 	}
 
 	// Messages dispatched for the old instance, delivered late.
@@ -2128,13 +2181,13 @@ func TestMessageForAnOlderInstanceNeverReachesTheReplacement(t *testing.T) {
 	if stopped, _ := r.profile.HandleCancel(stale, &FlowCancelParams{FlowID: "flow-p"}); stopped {
 		t.Error("a cancel for the old instance stopped the replacement")
 	}
-	if r.profile.ActiveFlows() != 1 {
-		t.Fatalf("active = %d: the replacement was ended by a stale message", r.profile.ActiveFlows())
+	if _, owned := r.orch.registry.lookupFlowOwner("flow-p"); !owned {
+		t.Fatalf("the retaken route was ended by a stale message")
 	}
-	// The same messages for the current instance do work.
-	fresh := withFlowGen(contextWithPeer(r.ctx, r.orch), cur.gen)
-	if stopped, err := r.profile.HandleCancel(fresh, &FlowCancelParams{FlowID: "flow-p"}); !stopped || err != nil {
-		t.Errorf("a cancel for the current instance: %v, %v", stopped, err)
+	// The claim ends by its own release, not by a stale or fresh cancel.
+	release()
+	if _, owned := r.orch.registry.lookupFlowOwner("flow-p"); owned {
+		t.Fatal("the claim outlived its release")
 	}
 }
 
@@ -2253,18 +2306,24 @@ func TestCancelIsAppliedOnlyToTheAuthorizedInstance(t *testing.T) {
 	old, _ := r.orch.registry.lookupFlow("flow-p")
 	r.profile.CancelFlow("flow-p")
 	waitFor(t, func() bool { _, owned := r.orch.registry.lookupFlowOwner("flow-p"); return !owned })
-	r.startParent(t, "flow-p") // another instance of the ID
+	// The ID stays the session's (Core 6.1, spec #83): what retakes it is
+	// the orchestrator's own claim, a new instance under the id.
+	release, ok := r.orch.registry.claimFlow("flow-p", "ses-1", r.profile)
+	if !ok {
+		t.Fatal("the claim could not retake the id")
+	}
+	defer release()
 
 	// A cancel authorized against the old route, applied late (as a deferred
-	// one is), must not stop the replacement.
+	// one is), must not stop the new instance.
 	stopped, err := r.orch.applyCancel(r.ctx, old, &FlowCancelParams{FlowID: "flow-p"})
 	if stopped || err != nil {
 		t.Errorf("stale cancel: stopped=%v err=%v", stopped, err)
 	}
-	if r.profile.ActiveFlows() != 1 {
-		t.Fatalf("active = %d: the replacement was stopped", r.profile.ActiveFlows())
+	if _, owned := r.orch.registry.lookupFlowOwner("flow-p"); !owned {
+		t.Fatal("the new instance was stopped by a stale cancel")
 	}
-	r.profile.CancelFlow("flow-p")
+	release()
 }
 
 func TestTerminalFlowTakesNoActionsAndNoCancel(t *testing.T) {
@@ -2630,8 +2689,10 @@ func TestCancelSessionFlowFindsAFlowOfThePeersDefaultSession(t *testing.T) {
 	if err := peer.Use(profile); err != nil {
 		t.Fatal(err)
 	}
-	// The start names no session: the flow is the default session's.
-	start := `{"jsonrpc":"2.0","id":"1","method":"wmp.flow.start","params":{"wmp":{"version":"0.1"},"flow_type":"parent","flow_id":"fp"}}`
+	// The start names its session (Core 3.2, spec #80: one that names none
+	// is not run); with no session store the flow is the named session's —
+	// the default-session binding of flowSession.
+	start := `{"jsonrpc":"2.0","id":"1","method":"wmp.flow.start","params":{"wmp":{"version":"0.1","session_id":"ses-1"},"flow_type":"parent","flow_id":"fp"}}`
 	if resp, err := peer.HandleRequestSync(context.Background(), []byte(start)); err != nil || strings.Contains(string(resp), `"error"`) {
 		t.Fatalf("start: %s, %v", resp, err)
 	}

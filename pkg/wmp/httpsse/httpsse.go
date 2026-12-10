@@ -800,6 +800,43 @@ func (h *ServerHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A session-scoped request that names no session is refused with -32602
+	// and is not run, on every binding (WMP Core 3.2, transport 4.5, spec
+	// #80): the responder does not choose a session for it — and this
+	// handler never routes one to a nameless session. The exempt kinds are
+	// the ones that select their session by a parameter or need none
+	// (Core 3.2): wmp.session.create (no session of its own, transport
+	// 4.3.1), wmp.session.resume (params.session_id, Core 4.5.1 — which
+	// this handler routes by, below), the MLS fetch (params.sessions,
+	// wmp-mls 5.4) and the sessionless wmp.relay.register (transport 6.5).
+	if sessionID == "" {
+		var env struct {
+			Method string `json:"method"`
+			Params struct {
+				SessionID string `json:"session_id"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(body, &env) == nil {
+			switch env.Method {
+			case wmp.MethodSessionCreate, wmp.MethodRelayRegister, "wmp.message.fetch":
+				// No session to name ("wmp.message.fetch" is the MLS
+				// fetch of sessions, wmp-mls 5.4).
+			case wmp.MethodSessionResume:
+				sessionID = env.Params.SessionID
+			}
+		}
+		if sessionID == "" && !isSessionCreate(body) {
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.Unmarshal(body, &req)
+			writeRPCError(w, req.ID, wmp.ErrInvalidParams, map[string]string{
+				"reason": "session id required",
+			})
+			return
+		}
+	}
+
 	sess := h.session(sessionID)
 
 	// Dispatch synchronously. The HTTP+SSE transport maps one POST to one

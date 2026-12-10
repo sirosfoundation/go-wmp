@@ -27,6 +27,15 @@ type registry struct {
 	flows    map[string]*flowEntry
 	starting map[string]*startState
 	nextGen  uint64
+
+	// usedFlows remembers, per session, every flow_id a start accepted or a
+	// claim took — the id is the session's for good: a responder refuses a
+	// wmp.flow.start whose flow_id was already used in the session, live or
+	// ended (WMP Core 6.1, spec #83), and never replaces, restarts or
+	// otherwise touches the flow that holds it. A start that failed created
+	// no flow and returns its id; the set is forgetFlows' to clear when the
+	// session itself ends.
+	usedFlows map[string]map[string]bool
 }
 
 func newRegistry() *registry {
@@ -36,6 +45,7 @@ func newRegistry() *registry {
 		resolvers:    make(map[string]ResolveHandler),
 		flows:        make(map[string]*flowEntry),
 		starting:     make(map[string]*startState),
+		usedFlows:    make(map[string]map[string]bool),
 	}
 }
 
@@ -215,12 +225,17 @@ const (
 
 // beginStart reserves flowID, for messages of sessionID, for a wmp.flow.start
 // (identified by startID) about to run a handler. It refuses when another start
-// of the flow_id is running, when it is routed to a claim, to another session's
-// flow, or to a route still in use, and when it is routed to a flow whose
-// handler manages its own routes unless the very same start is repeated, which
-// is acknowledged again (startDuplicate) without a second worker. An ordinary
-// handler's flow is replaced by a start of the same flow_id from the same
-// session, but only once route replaces it: a failed start leaves it routed.
+// of the flow_id is running, when it is routed (a claim, another session's
+// flow, a route still in use), and — WMP Core 6.1, spec #83 — when the
+// flow_id was already used in the session, live or ended: the flow that
+// holds it is not replaced, restarted or otherwise touched, and the start
+// is answered -31006 flow_id_in_use. The one acknowledgement is the very
+// same start of a live managed flow, repeated after a resume
+// (startDuplicate): no second worker runs.
+//
+// A start whose reservation ends in discardStart created no flow, so its
+// id is returned to the session (markUsed is undone there); every start
+// that publishes a flow, or a claim that takes the id, keeps it for good.
 func (r *registry) beginStart(flowID, sessionID string, startID [32]byte) startOutcome {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -233,12 +248,37 @@ func (r *registry) beginStart(flowID, sessionID string, startID [32]byte) startO
 			return startRefused
 		case e.managed && e.startID == startID && !e.terminal:
 			return startDuplicate
-		case e.managed:
+		default:
+			// Live under this id — a claim, another session's flow, a
+			// route in use, or a flow of this session. All of them are
+			// uses of it (Core 6.1): none is replaced.
 			return startRefused
 		}
 	}
+	if r.usedFlows[sessionID][flowID] {
+		// The id was used by an ended flow of this session (Core 6.1: live
+		// or ended).
+		return startRefused
+	}
+	r.markUsedLocked(sessionID, flowID)
 	r.starting[flowID] = &startState{session: sessionID, done: make(chan struct{})}
 	return startReserved
+}
+
+// markUsedLocked records that sessionID used flowID; r.mu is held.
+func (r *registry) markUsedLocked(sessionID, flowID string) {
+	if r.usedFlows[sessionID] == nil {
+		r.usedFlows[sessionID] = make(map[string]bool)
+	}
+	r.usedFlows[sessionID][flowID] = true
+}
+
+// forgetFlows drops sessionID's used-flow-id memory, for a session that
+// ended: its ids are gone with it.
+func (r *registry) forgetFlows(sessionID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.usedFlows, sessionID)
 }
 
 // route publishes the flow of a start that beginStart reserved, for messages of
@@ -355,12 +395,22 @@ func (r *registry) takeDeferred(flowID string) (ops []func(), done bool) {
 
 // discardStart ends the reservation of a start that failed, dropping what was
 // held for it.
+// discardStart ends the reservation of a start that failed, dropping what
+// was held for it. The start created no flow, so its id returns to the
+// session for a clean retry (WMP Core 6.1: an id is used by a flow, live or
+// ended — not by a start that was refused).
 func (r *registry) discardStart(flowID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if st, ok := r.starting[flowID]; ok {
 		delete(r.starting, flowID)
 		close(st.done)
+		if _, routed := r.flows[flowID]; !routed && r.usedFlows[st.session] != nil {
+			// The start created no flow (it failed before or while its
+			// handler ran, and what it had was abandoned): its id returns
+			// to the session for a clean retry.
+			delete(r.usedFlows[st.session], flowID)
+		}
 	}
 }
 
@@ -377,6 +427,9 @@ func (r *registry) claimFlow(flowID, sessionID string, h FlowHandler) (release f
 	if _, busy := r.starting[flowID]; busy {
 		return nil, false
 	}
+	// A claim is a live flow under the id (a sub-flow): the id becomes the
+	// session's, live or ended (Core 6.1).
+	r.markUsedLocked(sessionID, flowID)
 	r.nextGen++
 	gen := r.nextGen
 	r.flows[flowID] = &flowEntry{flowID: flowID, handler: h, session: sessionID, claimed: true, gen: gen}

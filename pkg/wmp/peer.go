@@ -95,6 +95,9 @@ type Peer struct {
 	identity       *sessionIdentity // nil: outbound messages are not stamped
 	versions       versionCache     // fallback per-session versions (see versionFor)
 	orchestrator   *OrchestratorMessageOptions
+	// principalIdentifier maps an authenticated principal to the WMP
+	// participant identifier it presents (Core 7.4); nil means Subject.
+	principalIdentifier func(Principal) string
 
 	// lifeDone is closed when the Peer is closed or Serve returns: flows
 	// started by a profile (AsyncFlowProfile) end with it, though not with
@@ -377,6 +380,11 @@ func (p *Peer) dispatchMethodInternal(ctx context.Context, method string, params
 	// Profiles shared by several peers learn from the context which peer a
 	// flow message arrived on.
 	ctx = contextWithPeer(ctx, p)
+	// A session-scoped request names its session on every binding (Core
+	// 3.2, spec #80): one that names none is refused and not run.
+	if err := p.requireSession(method, params); err != nil {
+		return nil, err
+	}
 	switch method {
 	case MethodSessionCreate:
 		var ps SessionCreateParams
@@ -399,6 +407,9 @@ func (p *Peer) dispatchMethodInternal(ctx context.Context, method string, params
 		}
 		p.handler.SessionClose(ctx, &ps)
 		p.forgetVersion(ps.WMP.SessionID)
+		// The session's flow ids are gone with it (Core 6.1: an id is
+		// scoped to its session).
+		p.registry.forgetFlows(ps.WMP.SessionID)
 		return nil, nil
 
 	case MethodSessionAuthenticate:
@@ -414,6 +425,9 @@ func (p *Peer) dispatchMethodInternal(ctx context.Context, method string, params
 			return nil, NewRPCError(ErrInvalidParams, nil)
 		}
 		if handled, err := p.interceptMessage(ctx, MethodMessageDeliver); handled {
+			return nil, err
+		}
+		if err := p.checkDeliver(ctx, &ps); err != nil {
 			return nil, err
 		}
 		p.handler.MessageDeliver(ctx, &ps)
@@ -604,7 +618,9 @@ func (p *Peer) dispatchFlowStart(ctx context.Context, ps *FlowStartParams) (inte
 	startID := startIdentity(ps)
 	switch p.registry.beginStart(ps.FlowID, session, startID) {
 	case startRefused:
-		return nil, NewRPCError(ErrFlowError, map[string]string{"reason": "flow_id in use"})
+		// The flow_id was already used in the session, live or ended (Core
+		// 6.1, spec #83): the existing flow is untouched.
+		return nil, NewRPCError(ErrFlowError, map[string]any{"reason": "flow_id_in_use", "retryable": false})
 	case startDuplicate:
 		// The same start again (a re-issue after a resume): the flow exists,
 		// and a second worker is not launched.

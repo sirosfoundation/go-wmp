@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -90,12 +91,50 @@ func (c *Config) defaults() {
 	}
 }
 
-// QueuedMessage is a message waiting for delivery.
+// The acknowledgment statuses of a queued message (WMP Core 5.3.1): an
+// entry acknowledged received, read or processed is never redelivered and
+// is freed (its id and status stay until its expiry, so a repeated deliver
+// with the same id is one delivery); one acknowledged failed or rejected
+// stays queued until it is retried or expires.
+const (
+	AckReceived  = "received"
+	AckRead      = "read"
+	AckProcessed = "processed"
+	AckFailed    = "failed"
+	AckRejected  = "rejected"
+)
+
+// freesEntry reports whether an acknowledgment status ends the entry's
+// redelivery (WMP Core 5.3.1): received, read and processed do; failed and
+// rejected leave it queued for a retry.
+func freesEntry(status string) bool {
+	switch status {
+	case AckReceived, AckRead, AckProcessed:
+		return true
+	}
+	return false
+}
+
+// QueuedMessage is one message waiting for delivery, with the identity and
+// acknowledgment state of its queue entry (WMP Core 5.3.1).
 type QueuedMessage struct {
-	Data      []byte
+	// ID is the message id of the deliver that queued it — the id an
+	// acknowledgment names, and the id a repeated deliver keeps to one
+	// delivery.
+	ID string
+	// Data is the delivered message. An acknowledgment that frees the entry
+	// drops it; the entry keeps its id and status until expiry either way.
+	Data []byte
+	// Status is the last acknowledgment recorded for the entry: "" while
+	// none arrived, then the status the recipient acknowledged.
+	Status    string
 	QueuedAt  time.Time
 	ExpiresAt time.Time
 }
+
+// ErrUnknownMessage is Ack's answer for an id the participant's queue holds
+// no entry or marker for.
+var ErrUnknownMessage = errors.New("no such queued message")
 
 // Registration tracks a registered participant.
 type Registration struct {
@@ -184,15 +223,19 @@ func (r *Relay) IsRegistered(participant string) bool {
 	return ok && time.Now().Before(reg.ExpiresAt)
 }
 
-// Enqueue adds a message to a participant's offline queue.
-// Returns ErrQueueFull if the queue is at capacity.
-func (r *Relay) Enqueue(participant string, data []byte) error {
+// Enqueue adds a message to a participant's offline queue, under the
+// message id of the deliver that carried it. A repeated deliver with the
+// same id has the effect of one delivery (WMP Core 5.3.1): an id the
+// queue still holds — an entry, or the marker of an acknowledged one not
+// yet past its expiry — is not enqueued again. Returns ErrQueueFull if
+// the queue is at capacity.
+func (r *Relay) Enqueue(participant, id string, data []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	queue := r.queues[participant]
 
-	// Purge expired messages first
+	// Drop what expired first: entries and acknowledged markers alike.
 	now := time.Now()
 	filtered := queue[:0]
 	for _, m := range queue {
@@ -203,11 +246,19 @@ func (r *Relay) Enqueue(participant string, data []byte) error {
 	r.queues[participant] = filtered
 	queue = filtered
 
+	for _, m := range queue {
+		if m.ID == id {
+			// One delivery, however many times the sender repeats the
+			// deliver (WMP Core 5.3.1).
+			return nil
+		}
+	}
 	if len(queue) >= r.config.MaxQueueSize {
 		return ErrQueueFull
 	}
 
 	msg := &QueuedMessage{
+		ID:        id,
 		Data:      append([]byte(nil), data...), // defensive copy
 		QueuedAt:  now,
 		ExpiresAt: now.Add(r.config.MessageTTL),
@@ -216,7 +267,52 @@ func (r *Relay) Enqueue(participant string, data []byte) error {
 	return nil
 }
 
-// Drain returns and removes all queued messages for a participant.
+// Ack records the recipient's acknowledgment of a queued message (WMP
+// Core 5.3.1) and settles the entry by its status:
+//
+//   - received, read or processed: the entry is never redelivered. Its
+//     payload is freed at once; the id and the status stay as a marker
+//     until the entry's expiry, so a repeated deliver with the same id
+//     still has the effect of one delivery.
+//   - failed or rejected: the entry stays queued, its status recorded,
+//     until it is retried (Drain hands it out again) or expires.
+//
+// The transport's event replay is a different mechanism (wmp-transport
+// 4.3.3): a replayed event is a retained copy of what the server already
+// sent, deduped by event id — Ack touches no replay state.
+//
+// Ack answers ErrUnknownMessage when the participant's queue holds no entry
+// or marker for the id.
+func (r *Relay) Ack(participant, messageID, status string) error {
+	switch status {
+	case AckReceived, AckRead, AckProcessed, AckFailed, AckRejected:
+	default:
+		return fmt.Errorf("relay: unknown acknowledgment status %q", status)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	queue := r.queues[participant]
+	for _, m := range queue {
+		if m.ID != messageID {
+			continue
+		}
+		m.Status = status
+		if freesEntry(status) {
+			// Free the payload; the marker keeps the id and status so the
+			// repeated deliver stays one delivery (WMP Core 5.3.1).
+			m.Data = nil
+		}
+		return nil
+	}
+	return ErrUnknownMessage
+}
+
+// Drain hands out the participant's queued messages for delivery: every
+// entry not yet freed by a received/read/processed acknowledgment and not
+// expired — a failed or rejected one among them, for its retry. The
+// entries stay queued: the queue is the store of what may be redelivered
+// until the recipient acknowledges it or it expires (WMP Core 5.3.1); the
+// acknowledgment, not the draining, frees an entry.
 func (r *Relay) Drain(participant string) []*QueuedMessage {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -226,15 +322,13 @@ func (r *Relay) Drain(participant string) []*QueuedMessage {
 		return nil
 	}
 
-	// Filter expired
 	now := time.Now()
 	result := make([]*QueuedMessage, 0, len(queue))
 	for _, m := range queue {
-		if now.Before(m.ExpiresAt) {
+		if now.Before(m.ExpiresAt) && !freesEntry(m.Status) {
 			result = append(result, m)
 		}
 	}
-	delete(r.queues, participant)
 	return result
 }
 

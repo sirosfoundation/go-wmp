@@ -119,10 +119,10 @@ func TestEnqueueAndDrain(t *testing.T) {
 	msg1 := []byte(`{"jsonrpc":"2.0","method":"wmp.message.deliver","params":{}}`)
 	msg2 := []byte(`{"jsonrpc":"2.0","method":"wmp.message.deliver","params":{"body":"hello"}}`)
 
-	if err := r.Enqueue(participant, msg1); err != nil {
+	if err := r.Enqueue(participant, "m-1", msg1); err != nil {
 		t.Fatalf("Enqueue 1: %v", err)
 	}
-	if err := r.Enqueue(participant, msg2); err != nil {
+	if err := r.Enqueue(participant, "m-2", msg2); err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
 
@@ -135,9 +135,10 @@ func TestEnqueueAndDrain(t *testing.T) {
 		t.Fatalf("Drain returned %d messages, want 2", len(messages))
 	}
 
-	// Queue should be empty after drain
-	if r.QueueLength(participant) != 0 {
-		t.Fatalf("QueueLength after drain = %d, want 0", r.QueueLength(participant))
+	// The entries stay queued until the acknowledgment frees them (Core
+	// 5.3.1): draining is a delivery attempt, not a free.
+	if r.QueueLength(participant) != 2 {
+		t.Fatalf("QueueLength after drain = %d, want 2 (the ack frees)", r.QueueLength(participant))
 	}
 }
 
@@ -147,10 +148,10 @@ func TestEnqueueQueueFull(t *testing.T) {
 	participant := "x509:san:dns:bob.example.com"
 	msg := []byte(`{}`)
 
-	r.Enqueue(participant, msg)
-	r.Enqueue(participant, msg)
+	r.Enqueue(participant, "m-1", msg)
+	r.Enqueue(participant, "m-2", msg)
 
-	err := r.Enqueue(participant, msg)
+	err := r.Enqueue(participant, "m-3", msg)
 	if err != ErrQueueFull {
 		t.Fatalf("err = %v, want ErrQueueFull", err)
 	}
@@ -190,7 +191,7 @@ func TestPurgeExpired(t *testing.T) {
 	}
 
 	// Enqueue a message
-	r.Enqueue(alice, []byte(`{}`))
+	r.Enqueue(alice, "m-1", []byte(`{}`))
 
 	// Wait for expiry
 	time.Sleep(5 * time.Millisecond)
@@ -226,7 +227,7 @@ func TestEnqueueDefensiveCopy(t *testing.T) {
 
 	participant := "x509:san:dns:alice.example.com"
 	data := []byte(`{"original": true}`)
-	r.Enqueue(participant, data)
+	r.Enqueue(participant, "m-1", data)
 
 	// Mutate the original data
 	data[0] = 'X'
@@ -235,4 +236,110 @@ func TestEnqueueDefensiveCopy(t *testing.T) {
 	if messages[0].Data[0] != '{' {
 		t.Fatal("Enqueue did not make a defensive copy")
 	}
+}
+
+// The acknowledged-entry rules of WMP Core 5.3.1 (spec #74): a message
+// acknowledged received, read or processed is never redelivered — its
+// payload is freed at the ack, its id and status stay as a marker until
+// expiry so a repeated deliver with the same id is one delivery; one
+// acknowledged failed stays queued for its retry; an unknown id is
+// ErrUnknownMessage.
+func TestAcknowledgedEntries(t *testing.T) {
+	r := New(Config{MaxQueueSize: 10, MessageTTL: time.Hour})
+	const alice = "x509:san:dns:alice.example.com"
+
+	for _, status := range []string{AckReceived, AckRead, AckProcessed} {
+		t.Run("ack "+status+" frees and never redelivers", func(t *testing.T) {
+			if err := r.Enqueue(alice, "m-"+status, []byte(`{"m":1}`)); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Ack(alice, "m-"+status, status); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range r.Drain(alice) {
+				if m.ID == "m-"+status {
+					t.Fatalf("an entry acknowledged %s was redelivered", status)
+				}
+			}
+			// A repeated deliver with the same id is one delivery: the
+			// marker keeps the id until expiry.
+			if err := r.Enqueue(alice, "m-"+status, []byte(`{"m":1}`)); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range r.Drain(alice) {
+				if m.ID == "m-"+status {
+					t.Fatalf("the marker did not keep the repeated deliver to one delivery")
+				}
+			}
+		})
+	}
+
+	t.Run("ack failed stays queued for the retry", func(t *testing.T) {
+		if err := r.Enqueue(alice, "m-failed", []byte(`{"m":2}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Ack(alice, "m-failed", AckFailed); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range r.Drain(alice) {
+			if m.ID == "m-failed" && m.Status == AckFailed && m.Data != nil {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("a failed entry must stay queued, with its payload, for its retry")
+		}
+	})
+
+	t.Run("an unknown id is refused", func(t *testing.T) {
+		if err := r.Ack(alice, "m-never", AckReceived); err != ErrUnknownMessage {
+			t.Fatalf("err = %v, want ErrUnknownMessage", err)
+		}
+		if err := r.Ack(alice, "m-failed", "delivered"); err == nil {
+			t.Fatal("an unknown status must be refused")
+		}
+	})
+
+	t.Run("a repeated deliver is one delivery", func(t *testing.T) {
+		if err := r.Enqueue(alice, "m-dup", []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Enqueue(alice, "m-dup", []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, m := range r.Drain(alice) {
+			if m.ID == "m-dup" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("the repeated deliver queued %d entries, want 1", n)
+		}
+	})
+
+	t.Run("the marker leaves at expiry", func(t *testing.T) {
+		short := New(Config{MessageTTL: time.Millisecond})
+		if err := short.Enqueue(alice, "m-gone", []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := short.Ack(alice, "m-gone", AckProcessed); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+		// The entry expired: the id may be used for a fresh delivery.
+		if err := short.Enqueue(alice, "m-gone", []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range short.Drain(alice) {
+			if m.ID == "m-gone" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("after expiry the id is fresh again")
+		}
+	})
 }

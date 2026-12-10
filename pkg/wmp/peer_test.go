@@ -303,7 +303,7 @@ func TestPeer_CredentialNotification_NotImplemented(t *testing.T) {
 	// Sending as a Call (not Notify) so we get an error response back.
 	var result json.RawMessage
 	err := client.Call(ctx, MethodCredentialNotification, json.RawMessage(`{
-		"wmp": {"version": "1.0"},
+		"wmp": {"version": "1.0", "session_id": "s"},
 		"flow_id": "f",
 		"notification_id": "n",
 		"event": "credential_accepted"
@@ -804,7 +804,7 @@ func TestPeer_WithProfile(t *testing.T) {
 		t.Fatal("profile not initialized via WithProfile")
 	}
 
-	req, _ := NewRequest("1", profile.MethodName, map[string]interface{}{"hello": "world"})
+	req, _ := NewRequest("1", profile.MethodName, map[string]interface{}{"wmp": map[string]string{"version": Version, "session_id": "s"}, "hello": "world"})
 	data, _ := json.Marshal(req)
 	resp, err := p.HandleRequestSync(context.Background(), data)
 	if err != nil {
@@ -840,7 +840,7 @@ func TestPeer_WithProfileRegistrationError(t *testing.T) {
 	}
 
 	// The first profile should still be usable.
-	req, _ := NewRequest("1", first.MethodName, map[string]interface{}{"hello": "world"})
+	req, _ := NewRequest("1", first.MethodName, map[string]interface{}{"wmp": map[string]string{"version": Version, "session_id": "s"}, "hello": "world"})
 	data, _ := json.Marshal(req)
 	resp, err := p.HandleRequestSync(context.Background(), data)
 	if err != nil {

@@ -635,7 +635,7 @@ func TestPeerWithSessionHandler(t *testing.T) {
 		t.Fatalf("foreign resume: %+v hooks=%d", msg.Error, hookCalls)
 	}
 	// Embedding keeps other BaseHandler/override methods working.
-	if msg = peerCall(t, peer, ctx, MethodCapabilityList, &CapabilityListParams{WMP: Metadata{Version: Version}}); msg.Error != nil || h.custom != 1 {
+	if msg = peerCall(t, peer, ctx, MethodCapabilityList, &CapabilityListParams{WMP: Metadata{Version: Version, SessionID: created.WMP.SessionID}}); msg.Error != nil || h.custom != 1 {
 		t.Fatalf("override: %+v", msg.Error)
 	}
 }
