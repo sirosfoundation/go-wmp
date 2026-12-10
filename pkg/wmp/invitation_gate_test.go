@@ -593,3 +593,310 @@ type rejectingChallenges struct{}
 func (rejectingChallenges) VerifyChallenge(context.Context, string, *AuthObject) error {
 	return errors.New("bad signature")
 }
+
+// A challenge-response JOIN completes at wmp.session.authenticate into the
+// join's effects (5.4): the result is the authenticate's, carrying the
+// existing session's session_id and the MLS Welcome (5.3), and the pending
+// session ends.
+func TestGateChallengeJoinCompletesAtAuthenticate(t *testing.T) {
+	_, peer, sessions, store := newGate(t, InvitationGateConfig{
+		ChallengeVerify: &acceptAllChallenges{},
+		JoinSession: func(context.Context, *Session, string) (string, error) {
+			return "welcome-bytes", nil
+		},
+	})
+	if err := sessions.Create(&Session{ID: "ses-join001", Security: SecurityMode{Mode: "mls"}}); err != nil {
+		t.Fatal(err)
+	}
+	inv := issue(t, store, InvitationPurposeJoin, "ses-join001")
+
+	result, err := invitedCreate(t, peer, "", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.WMP.Sender = "did:key:z6MkBob"
+		ps.JoinSessionID = "ses-join001"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create SessionCreateResult
+	if json.Unmarshal(result, &create) != nil || create.Challenge == "" {
+		t.Fatalf("pending join result: %s", result)
+	}
+
+	auth, aerr := NewRequest("a-1", MethodSessionAuthenticate, SessionAuthenticateParams{
+		WMP:  Metadata{Version: Version, SessionID: create.WMP.SessionID},
+		Auth: AuthObject{Type: AuthTypeSignedChallenge, Challenge: create.Challenge, Signature: "sig"},
+	})
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	raw, _ := json.Marshal(auth)
+	resp, rerr := peer.HandleRequestSync(context.Background(), raw)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var msg Message
+	if err := json.Unmarshal(resp, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Error != nil {
+		t.Fatalf("authenticate: %v", msg.Error)
+	}
+	var done SessionAuthenticateResult
+	if json.Unmarshal(msg.Result, &done) != nil || !done.Authenticated || done.WMP.SessionID != "ses-join001" {
+		t.Fatalf("authenticate result: %s", msg.Result)
+	}
+	// The join's effects: the participant is in the existing session, the
+	// pending session is gone, the nonce is spent.
+	sess, ok := sessions.Get("ses-join001")
+	if !ok || !containsString(sess.Participants, "did:key:z6MkBob") {
+		t.Fatalf("the join did not happen: %+v", sess)
+	}
+	if _, ok := sessions.Get(create.WMP.SessionID); ok {
+		t.Fatal("the pending session must end with the join")
+	}
+	if _, rerr := store.Reserve(inv.Nonce); !errors.Is(rerr, ErrNonceConsumed) {
+		t.Fatalf("the completed join must consume the nonce: %v", rerr)
+	}
+}
+
+// An x5c credential rides the same pending session as a signed challenge
+// (5.4: its signed challenge binds the server-assigned session id).
+func TestGateX5CGoesPending(t *testing.T) {
+	_, peer, _, store := newGate(t, InvitationGateConfig{ChallengeVerify: &acceptAllChallenges{}})
+	inv := issue(t, store, InvitationPurposeSession, "")
+	result, err := invitedCreate(t, peer, "did:key:z6MkBob", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.WMP.Sender = "did:key:z6MkBob"
+		ps.Auth = &AuthObject{Type: AuthTypeX5C, X5C: []string{"cert"}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create SessionCreateResult
+	if json.Unmarshal(result, &create) != nil || create.Challenge == "" {
+		t.Fatalf("x5c create must answer with a pending session: %s", result)
+	}
+}
+
+// An auth type the gate cannot authenticate is refused with the nonce
+// spent, whatever the sender (5.4: it MUST refuse).
+func TestGateUnknownAuthTypeRefuses(t *testing.T) {
+	_, peer, _, store := newGate(t, InvitationGateConfig{ChallengeVerify: &acceptAllChallenges{}})
+	inv := issue(t, store, InvitationPurposeSession, "")
+	_, err := invitedCreate(t, peer, "did:key:z6MkBob", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.Auth = &AuthObject{Type: "quantum-woo"}
+	})
+	wantRefusal(t, err, ErrNotAuthorized, InvitationReasonCredentialInvalid)
+	if _, rerr := store.Reserve(inv.Nonce); !errors.Is(rerr, ErrNonceConsumed) {
+		t.Fatalf("an unusable auth type must spend the nonce: %v", rerr)
+	}
+}
+
+// A store whose Consume fails while the credential arm refuses answers
+// -32603, and the nonce never becomes valid again (5.2, store failure).
+func TestGateRefusalConsumeFailureIsInternal(t *testing.T) {
+	failing := &failingConsumeStore{InvitationStore: NewMemoryInvitationStore(), failConsume: true}
+	cfg := InvitationGateConfig{Store: failing}
+	gate := NewInvitationGate(cfg)
+	peer := NewPeer(nil, &gateTestHandler{})
+	peer.UseMiddleware(gate.Middleware())
+	inv := issue(t, failing.InvitationStore, InvitationPurposeSession, "")
+
+	_, err := invitedCreate(t, peer, "", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.Auth = &AuthObject{Type: AuthTypeMTLS}
+	})
+	wantRefusal(t, err, ErrInternalError, "")
+	if _, rerr := failing.InvitationStore.Reserve(inv.Nonce); !errors.Is(rerr, ErrNonceConsumed) {
+		t.Fatalf("an unconfirmed consume must keep the nonce consumed: %v", rerr)
+	}
+}
+
+// A store whose Consume fails at the authenticate that completes a
+// challenge-response create answers -32603 and the session does not
+// activate (5.2: everything the create does is provisional until the
+// consume is recorded).
+func TestGateChallengeConsumeFailureDoesNotActivate(t *testing.T) {
+	failing := &failingConsumeStore{InvitationStore: NewMemoryInvitationStore(), failConsume: true}
+	cfg := InvitationGateConfig{
+		Store:           failing,
+		Sessions:        NewMemorySessionStore(),
+		ChallengeVerify: &acceptAllChallenges{},
+	}
+	gate := NewInvitationGate(cfg)
+	peer := NewPeer(nil, &gateTestHandler{}, WithSessionStore(cfg.Sessions))
+	peer.UseMiddleware(gate.Middleware())
+	inv := issue(t, failing.InvitationStore, InvitationPurposeSession, "")
+
+	result, err := invitedCreate(t, peer, "", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.WMP.Sender = "did:key:z6MkBob"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create SessionCreateResult
+	_ = json.Unmarshal(result, &create)
+
+	auth, _ := NewRequest("a-1", MethodSessionAuthenticate, SessionAuthenticateParams{
+		WMP:  Metadata{Version: Version, SessionID: create.WMP.SessionID},
+		Auth: AuthObject{Type: AuthTypeSignedChallenge, Challenge: create.Challenge, Signature: "sig"},
+	})
+	raw, _ := json.Marshal(auth)
+	resp, rerr := peer.HandleRequestSync(context.Background(), raw)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var msg Message
+	_ = json.Unmarshal(resp, &msg)
+	wantRefusal(t, msg.Error, ErrInternalError, "")
+	if _, rerr := failing.InvitationStore.Reserve(inv.Nonce); !errors.Is(rerr, ErrNonceConsumed) {
+		t.Fatalf("an unconfirmed consume must keep the nonce consumed: %v", rerr)
+	}
+	if _, ok := cfg.Sessions.Get(create.WMP.SessionID); ok {
+		t.Fatal("the provisional session must not activate")
+	}
+}
+
+// A challenge-response create whose invitation names a dead join session
+// releases the nonce when the authenticate finds no session to join
+// (5.2 rule 3 at the completing authenticate).
+func TestGateChallengeJoinDeadSessionReleases(t *testing.T) {
+	_, peer, sessions, store := newGate(t, InvitationGateConfig{
+		ChallengeVerify: &acceptAllChallenges{},
+	})
+	if err := sessions.Create(&Session{ID: "ses-join001"}); err != nil {
+		t.Fatal(err)
+	}
+	inv := issue(t, store, InvitationPurposeJoin, "ses-join001")
+	result, err := invitedCreate(t, peer, "", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.WMP.Sender = "did:key:z6MkBob"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create SessionCreateResult
+	_ = json.Unmarshal(result, &create)
+
+	// The join session dies while the challenge is out.
+	if err := sessions.Delete("ses-join001"); err != nil {
+		t.Fatal(err)
+	}
+
+	auth, _ := NewRequest("a-1", MethodSessionAuthenticate, SessionAuthenticateParams{
+		WMP:  Metadata{Version: Version, SessionID: create.WMP.SessionID},
+		Auth: AuthObject{Type: AuthTypeSignedChallenge, Challenge: create.Challenge, Signature: "sig"},
+	})
+	raw, _ := json.Marshal(auth)
+	resp, rerr := peer.HandleRequestSync(context.Background(), raw)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var msg Message
+	_ = json.Unmarshal(resp, &msg)
+	wantRefusal(t, msg.Error, ErrSessionNotFound, "")
+	// The consume was recorded before the join effects ran (5.2), so the
+	// nonce stays spent: the -31000 released nothing.
+	if _, rerr := store.Reserve(inv.Nonce); rerr == nil {
+		t.Fatal("a nonce whose consume was recorded never becomes valid again")
+	}
+}
+
+// A store that hands out an expired invitation without checking (Reserve
+// returning it anyway) is caught by the gate's own expiry check: the
+// refusal is 5.2's invitation_expired and the nonce is spent.
+type expiredHandingStore struct {
+	InvitationStore
+}
+
+func (s *expiredHandingStore) Reserve(nonce string) (*Invitation, error) {
+	inv, err := s.InvitationStore.Reserve(nonce)
+	if err != nil {
+		return nil, err
+	}
+	inv.ExpiresAt = time.Now().Add(-time.Second)
+	return inv, nil
+}
+
+func TestGateStoreThatMissesExpiry(t *testing.T) {
+	inner := NewMemoryInvitationStore()
+	cfg := InvitationGateConfig{Store: &expiredHandingStore{InvitationStore: inner}}
+	gate := NewInvitationGate(cfg)
+	peer := NewPeer(nil, &gateTestHandler{})
+	peer.UseMiddleware(gate.Middleware())
+	inv := issue(t, inner, InvitationPurposeSession, "")
+
+	_, err := invitedCreate(t, peer, "x509:san:dns:bob.example.com", inv.Nonce, nil)
+	wantRefusal(t, err, ErrNotAuthorized, InvitationReasonExpired)
+	if _, rerr := inner.Reserve(inv.Nonce); !errors.Is(rerr, ErrNonceConsumed) {
+		t.Fatalf("the expired nonce must be spent, never valid again: %v", rerr)
+	}
+}
+
+// failingSessions fails every Create: a pending create cannot even be
+// answered (5.2 rule 3, the responder's store), so the nonce is released.
+type failingSessions struct {
+	SessionStore
+}
+
+func (failingSessions) Create(*Session) error { return errors.New("store down") }
+
+func TestGatePendingStoreFailureReleases(t *testing.T) {
+	inner := NewMemoryInvitationStore()
+	sessions := &failingSessions{SessionStore: NewMemorySessionStore()}
+	cfg := InvitationGateConfig{Store: inner, Sessions: sessions, ChallengeVerify: &acceptAllChallenges{}}
+	gate := NewInvitationGate(cfg)
+	peer := NewPeer(nil, &gateTestHandler{})
+	peer.UseMiddleware(gate.Middleware())
+	inv := issue(t, inner, InvitationPurposeSession, "")
+
+	_, err := invitedCreate(t, peer, "", inv.Nonce, func(ps *SessionCreateParams) {
+		ps.WMP.Sender = "did:key:z6MkBob"
+	})
+	wantRefusal(t, err, ErrInternalError, "")
+	if _, rerr := inner.Reserve(inv.Nonce); rerr != nil {
+		t.Fatalf("a store failure before the pending answer must release the nonce: %v", rerr)
+	}
+}
+
+// A JoinSession hook that refuses settles by who the refusal rests on
+// (5.2): a -31007 (rate limited) releases the nonce; anything else spends
+// it.
+func TestGateJoinHookRefusal(t *testing.T) {
+	cases := []struct {
+		name     string
+		refuse   *RPCError
+		consumes bool
+	}{
+		{"rate limited releases", NewRPCError(ErrRateLimited, nil), false},
+		{"a bad commit spends", NewRPCError(ErrInvalidParams, nil), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := NewMemoryInvitationStore()
+			sessions := NewMemorySessionStore()
+			if err := sessions.Create(&Session{ID: "ses-join001"}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := InvitationGateConfig{
+				Store:    inner,
+				Sessions: sessions,
+				JoinSession: func(context.Context, *Session, string) (string, error) {
+					return "", tc.refuse
+				},
+			}
+			gate := NewInvitationGate(cfg)
+			peer := NewPeer(nil, &gateTestHandler{})
+			peer.UseMiddleware(gate.Middleware())
+			inv := issue(t, inner, InvitationPurposeJoin, "ses-join001")
+
+			_, err := invitedCreate(t, peer, "x509:san:dns:bob.example.com", inv.Nonce,
+				func(ps *SessionCreateParams) { ps.Auth = &AuthObject{Type: AuthTypeMTLS} })
+			wantRefusal(t, err, tc.refuse.Code, "")
+			_, rerr := inner.Reserve(inv.Nonce)
+			if tc.consumes && !errors.Is(rerr, ErrNonceConsumed) {
+				t.Fatalf("a hook refusal resting on the request must spend the nonce: %v", rerr)
+			}
+			if !tc.consumes && rerr != nil {
+				t.Fatalf("a hook refusal resting on the responder must release the nonce: %v", rerr)
+			}
+		})
+	}
+}

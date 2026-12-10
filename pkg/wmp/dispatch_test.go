@@ -25,9 +25,9 @@ func (h *fullHandler) SessionAuthenticate(_ context.Context, params *SessionAuth
 	return &SessionAuthenticateResult{WMP: Metadata{Version: Version, SessionID: params.WMP.SessionID}}, nil
 }
 
-func (h *fullHandler) MessageDeliver(_ context.Context, params *MessageDeliverParams)   {}
-func (h *fullHandler) MessageAck(_ context.Context, params *MessageAckParams)             {}
-func (h *fullHandler) MessageStatus(_ context.Context, params *MessageStatusParams)       {}
+func (h *fullHandler) MessageDeliver(_ context.Context, params *MessageDeliverParams) {}
+func (h *fullHandler) MessageAck(_ context.Context, params *MessageAckParams)         {}
+func (h *fullHandler) MessageStatus(_ context.Context, params *MessageStatusParams)   {}
 func (h *fullHandler) MessagePoll(_ context.Context, params *MessagePollParams) (*MessagePollResult, error) {
 	return &MessagePollResult{WMP: Metadata{Version: Version}}, nil
 }
@@ -253,10 +253,10 @@ type methodProfile struct {
 	methods []string
 }
 
-func (p *methodProfile) Name() string                { return "method-profile" }
-func (p *methodProfile) Capabilities() []string      { return nil }
-func (p *methodProfile) Init(ctx PeerContext) error  { return nil }
-func (p *methodProfile) Methods() []string           { return p.methods }
+func (p *methodProfile) Name() string               { return "method-profile" }
+func (p *methodProfile) Capabilities() []string     { return nil }
+func (p *methodProfile) Init(ctx PeerContext) error { return nil }
+func (p *methodProfile) Methods() []string          { return p.methods }
 func (p *methodProfile) HandleMethod(ctx context.Context, method string, params json.RawMessage) (interface{}, error) {
 	return nil, nil
 }

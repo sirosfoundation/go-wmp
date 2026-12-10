@@ -87,6 +87,7 @@ func (BaseHandler) FlowCancel(context.Context, *FlowCancelParams) (*FlowCancelRe
 func (BaseHandler) Resolve(context.Context, *ResolveParams) (*ResolveResult, error) {
 	return nil, NewRPCError(ErrMethodNotFound, nil)
 }
+
 // CredentialNotification is a no-op so that BaseHandler satisfies
 // CredentialNotificationHandler. Override to handle OID4VCI §10 events.
 func (BaseHandler) CredentialNotification(context.Context, *CredentialNotificationParams) {}

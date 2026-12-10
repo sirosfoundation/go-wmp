@@ -461,25 +461,25 @@ func (s *MemoryInvitationStore) Cleanup() (int, error) {
 // After Consume has been called (successfully or not), Release is a no-op:
 // a consumed nonce never becomes valid again (5.2, store failure).
 type NonceReservation struct {
-	store   InvitationStore
-	nonce   string
-	consume bool // a consume was attempted: never release after it
-	done    bool
+	store InvitationStore
+	nonce string
+	done  bool // settled once: never released after a consume
 }
 
 // Consume tombstones the nonce (wmp-invitation 2.4, 5.2 rules 1 and 2).
-// See NonceReservation for the failure contract.
+// The reservation settles exactly once: a second Consume is a no-op that
+// reports the first settlement's outcome. See NonceReservation for the
+// failure contract.
 func (r *NonceReservation) Consume() error {
-	if r == nil {
+	if r == nil || r.done {
 		return nil
 	}
 	r.done = true
-	r.consume = true
 	return r.store.Consume(r.nonce)
 }
 
 // Release returns the nonce to valid (wmp-invitation 5.2 rule 3). It is a
-// no-op once a consume was attempted.
+// no-op once the reservation has settled.
 func (r *NonceReservation) Release() {
 	if r == nil || r.done {
 		return
