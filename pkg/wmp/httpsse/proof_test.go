@@ -185,7 +185,7 @@ func TestProofCreateIsRefusedByThePrincipalCallback(t *testing.T) {
 	pki := newProofPKI(t)
 	f := newSecuredFixture(t, func(cfg *ServerConfig) {
 		cfg.Proof = &ProofConfig{
-			Verifier:  &proof.Verifier{Roots: pki.roots},
+			Verifier:  &proof.Verifier{Roots: pki.roots, Replay: proof.NewMemoryReplayCache()},
 			Principal: func(*proof.Proof) (wmp.Principal, error) { return wmp.Principal{}, errors.New("not welcome") },
 		}
 	})
@@ -240,7 +240,7 @@ func TestProofURLOverride(t *testing.T) {
 	const alice = "https://alice.example.com"
 	f := newSecuredFixture(t, func(cfg *ServerConfig) {
 		cfg.Proof = &ProofConfig{
-			Verifier:  &proof.Verifier{Roots: pki.roots},
+			Verifier:  &proof.Verifier{Roots: pki.roots, Replay: proof.NewMemoryReplayCache()},
 			Principal: func(*proof.Proof) (wmp.Principal, error) { return wmp.Principal{Subject: alice}, nil },
 			URL:       func(r *http.Request) string { return "https://relay.example.com/wmp" },
 		}
