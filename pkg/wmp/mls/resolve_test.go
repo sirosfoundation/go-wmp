@@ -2,6 +2,7 @@ package mls
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -9,11 +10,20 @@ import (
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 )
 
+// testKeyPackage builds a published KeyPackage the way WMP MLS 2.3 (spec
+// #63) requires: its id is the KeyPackageRef (RFC 9420 5.2) of its
+// key_package, so the publisher-side id computation and the recipient-side
+// validation both accept it.
 func testKeyPackage(id string) KeyPackage {
+	raw := keyPackage(CipherSuiteX25519AES128GCM, []byte(id))
+	ref, err := KeyPackageRef(raw)
+	if err != nil {
+		panic(err)
+	}
 	return KeyPackage{
-		ID:          id,
+		ID:          ref,
 		CipherSuite: CipherSuiteX25519AES128GCM,
-		KeyPackage:  "kp-" + id,
+		KeyPackage:  base64.RawURLEncoding.EncodeToString(raw),
 		Expires:     "2026-12-31T00:00:00Z",
 	}
 }
@@ -34,13 +44,17 @@ func TestNewKeyPackagesResolveResult(t *testing.T) {
 	}
 
 	// The metadata carries the same shape as the well-known endpoint's
-	// key_packages array (WMP MLS 2.3).
+	// key_packages array (WMP MLS 2.3), and the id is the KeyPackageRef of
+	// the key_package it carries (spec #63).
 	var resp KeyPackagesResponse
 	if err := json.Unmarshal(result.Metadata, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.KeyPackages) != 1 || resp.KeyPackages[0].KeyPackage != "kp-kp-1" {
+	if len(resp.KeyPackages) != 1 {
 		t.Fatalf("key_packages: got %+v", resp.KeyPackages)
+	}
+	if err := ValidateKeyPackages(resp.KeyPackages); err != nil {
+		t.Fatalf("published entry: %v", err)
 	}
 }
 

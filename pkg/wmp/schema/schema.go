@@ -152,6 +152,21 @@ func (v *Validator) ValidateMetadata(data []byte) error {
 	return v.validate("wmp-metadata.json", data)
 }
 
+// ValidateMatchResult validates the result member of a wmp.flow.complete
+// for a flow of type match against the closed three-member set of
+// match-result.json (WMP OpenID4x 3.3.2, 3.3.3, spec #30): nothing but
+// satisfiable, satisfiable_query_ids and code, and code exactly when
+// satisfiable is false.
+//
+// The caller selects this schema by the flow type it recorded for the
+// flow_id when the flow started, never by members of the result: a match
+// result that omits satisfiable is refused here, and a completion result of
+// another flow type is none of this schema's business (flow-complete.json
+// instead).
+func (v *Validator) ValidateMatchResult(data []byte) error {
+	return v.validate("methods/match-result.json", data)
+}
+
 // MethodSchemas returns the list of methods that have request schemas.
 func (v *Validator) MethodSchemas() []string {
 	methods := make([]string, 0, len(methodSchemaMap))

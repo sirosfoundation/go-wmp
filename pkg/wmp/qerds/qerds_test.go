@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -97,10 +98,25 @@ type fakeERDS struct {
 	resolves      int
 }
 
+// publishedKeyPackage builds a KeyPackage entry whose id is its
+// KeyPackageRef (WMP MLS 2.3, spec #63): the sender recomputes it from the
+// key_package and refuses a list whose ids do not name their packages.
+func publishedKeyPackage(t *testing.T, suite int, payload string) mls.KeyPackage {
+	t.Helper()
+	raw := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint16(raw[2:4], uint16(suite))
+	copy(raw[4:], payload)
+	kp, err := mls.NewKeyPackage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kp
+}
+
 func newFakeERDS(t *testing.T) *fakeERDS {
 	e := &fakeERDS{
 		t:             t,
-		recipients:    map[string][]mls.KeyPackage{bob: {{CipherSuite: 2, KeyPackage: "a3AtYm9i"}}},
+		recipients:    map[string][]mls.KeyPackage{bob: {publishedKeyPackage(t, 2, "kp-bob")}},
 		security:      `{"mode":"mls","cipher_suites":[1,2]}`,
 		refuse:        map[string]*wmp.RPCError{},
 		resolveAnswer: map[string]string{},
@@ -355,7 +371,7 @@ func TestSendRunsTheConsignment(t *testing.T) {
 	// The MLS engine gets the sender's chain as the leaf credential and the
 	// KeyPackage that was resolved for the recipient.
 	req := e.mls.requests[0]
-	if len(req.Certificates) != 2 || string(req.Certificates[0]) != string(e.cred.cred.Chain[0].Raw) || req.KeyPackages[bob].KeyPackage != "a3AtYm9i" {
+	if len(req.Certificates) != 2 || string(req.Certificates[0]) != string(e.cred.cred.Chain[0].Raw) || req.KeyPackages[bob].KeyPackage != e.erds.recipients[bob][0].KeyPackage {
 		t.Fatalf("group request %+v", req)
 	}
 	if res.SessionID != sid || res.GroupID != gp.GroupID || res.CipherSuite != 2 || res.Epoch != 1 || res.Confirmed {
@@ -525,14 +541,14 @@ func TestPlaintextHash(t *testing.T) {
 func TestSeveralRecipientsShareOneGroup(t *testing.T) {
 	e := setup(t)
 	e.cfg.Recipients = []string{bob, carol}
-	e.erds.recipients[bob] = []mls.KeyPackage{{CipherSuite: 1, KeyPackage: "Ym9iLTE"}, {CipherSuite: 2, KeyPackage: "Ym9iLTI"}}
-	e.erds.recipients[carol] = []mls.KeyPackage{{CipherSuite: 2, KeyPackage: "Y2Fyb2wtMg"}}
+	e.erds.recipients[bob] = []mls.KeyPackage{publishedKeyPackage(t, 1, "bob-1"), publishedKeyPackage(t, 2, "bob-2")}
+	e.erds.recipients[carol] = []mls.KeyPackage{publishedKeyPackage(t, 2, "carol-2")}
 	res, err := Send(context.Background(), e.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := e.mls.requests[0]
-	if res.CipherSuite != 2 || req.KeyPackages[bob].KeyPackage != "Ym9iLTI" || req.KeyPackages[carol].KeyPackage != "Y2Fyb2wtMg" {
+	if res.CipherSuite != 2 || req.KeyPackages[bob].KeyPackage != e.erds.recipients[bob][1].KeyPackage || req.KeyPackages[carol].KeyPackage != e.erds.recipients[carol][0].KeyPackage {
 		t.Fatalf("suite %d, request %+v", res.CipherSuite, req)
 	}
 	var gp mls.GroupCreateParams
@@ -547,7 +563,7 @@ func TestSeveralRecipientsShareOneGroup(t *testing.T) {
 
 func TestSuiteComesFromTheKeyPackageWithinTheSession(t *testing.T) {
 	e := setup(t)
-	e.erds.recipients[bob] = []mls.KeyPackage{{CipherSuite: 1, KeyPackage: "Ym9iLTE"}}
+	e.erds.recipients[bob] = []mls.KeyPackage{publishedKeyPackage(t, 1, "bob-1")}
 	res, err := Send(context.Background(), e.cfg)
 	if err != nil || res.CipherSuite != 1 {
 		t.Fatalf("got %+v, %v", res, err)
@@ -584,12 +600,30 @@ func TestResolveRefusals(t *testing.T) {
 			t.Errorf("%s: the flow went on", name)
 		}
 	}
+
+	// A list whose id does not name its KeyPackage is invalid: the recipient
+	// recomputes the KeyPackageRef and must not trust the id (WMP MLS 2.3,
+	// spec #63).
+	kp := publishedKeyPackage(t, 2, "bob-2")
+	lied, _ := json.Marshal(map[string]any{"key_packages": []any{
+		map[string]any{"id": "not-the-ref", "cipher_suite": 2, "key_package": kp.KeyPackage},
+	}})
+	e := setup(t)
+	e.erds.resolveAnswer["mls_key_packages"] = `{"type":"mls_key_packages","metadata":` + string(lied) + `}`
+	if _, err := Send(context.Background(), e.cfg); stepOf(err) != StepResolve {
+		t.Errorf("a lying id: got %v", err)
+	}
+	if len(e.erds.of(mls.MethodGroupCreate)) != 0 || len(e.erds.of(wmp.MethodMessageDeliver)) != 0 || len(e.mls.requests) != 0 {
+		t.Error("a lying id: the flow went on")
+	}
 }
 
 func TestResolveAnswerInMetadata(t *testing.T) {
 	e := setup(t)
 	e.erds.resolveAnswer["participant"] = `{"type":"participant","metadata":{"resolved":true,"qerds_capable":true}}`
-	e.erds.resolveAnswer["mls_key_packages"] = `{"type":"mls_key_packages","metadata":{"key_packages":[{"cipher_suite":2,"key_package":"a3A"}]}}`
+	kp := publishedKeyPackage(t, 2, "bob-2")
+	kps, _ := json.Marshal(map[string]any{"key_packages": []mls.KeyPackage{kp}})
+	e.erds.resolveAnswer["mls_key_packages"] = `{"type":"mls_key_packages","metadata":` + string(kps) + `}`
 	res, err := Send(context.Background(), e.cfg)
 	if err != nil || res.CipherSuite != 2 {
 		t.Fatalf("got %+v, %v", res, err)

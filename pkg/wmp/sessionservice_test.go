@@ -841,7 +841,9 @@ func TestSessionServiceComposesWithGatingAndOrchestrator(t *testing.T) {
 	assertUnsupported(t, flowStartRPC(t, peer, created.WMP.SessionID, "b"), "b", "cap-b")
 
 	m := peerCall(t, peer, ctxFor(alice), MethodMessageDeliver, MessageDeliverParams{WMP: Metadata{Version: Version, SessionID: created.WMP.SessionID}})
-	if m.Error == nil || m.Error.Code != ErrParticipantNotFound || h.deliver != 0 {
+	// The session negotiated cap-a only, no messaging: the deliver request
+	// is -31005 {"unsupported": "messaging"} (Core 5.1, spec #29).
+	if m.Error == nil || m.Error.Code != ErrCapabilityNotSupported || string(m.Error.Data) != `{"unsupported":"messaging"}` || h.deliver != 0 {
 		t.Fatalf("deliver: %+v (handler calls %d)", m.Error, h.deliver)
 	}
 }

@@ -499,6 +499,12 @@ func (c *client) resolveRecipient(ctx context.Context, recipient string) ([]mls.
 		}
 		out[i] = mls.KeyPackage{ID: kp.ID, CipherSuite: *kp.CipherSuite, KeyPackage: kp.KeyPackage, Expires: kp.Expires}
 	}
+	// The recipient of a list must not trust id: it recomputes each
+	// KeyPackageRef from key_package and treats an entry whose id differs
+	// as invalid (WMP MLS 2.3, spec #63).
+	if err := mls.ValidateKeyPackages(out); err != nil {
+		return nil, fmt.Errorf("%s: %w", recipient, err)
+	}
 	return out, nil
 }
 

@@ -351,10 +351,14 @@ type SignSubFlowParams struct {
 	// the client for a fresh ephemeral response-encryption key for the
 	// credential response (OID4VCI credential_response_encryption). The
 	// engine negotiated Alg and Enc from the issuer metadata; Required means
-	// it fails the issuance if the client declines. The client answers in the
-	// sign result with credential_response_encryption_jwk (a public JWK),
-	// which passes through as-is. Omitted when the issuer offers no response
-	// encryption; peers that do not know the member ignore it.
+	// it fails the issuance if the client declines (WMP OpenID4x 3.1.5.1,
+	// spec #32: it is true when the issuer requires encryption, or when the
+	// configuration's auxiliary_data_supported.to_wallet lists a type with
+	// Secret Values — see CredentialResponseEncryptionRequired). The client
+	// answers in the sign result with credential_response_encryption_jwk (a
+	// public JWK), which passes through as-is. Omitted when the issuer
+	// offers no response encryption; peers that do not know the member
+	// ignore it.
 	CredentialResponseEncryption *CredentialResponseEncryption `json:"credential_response_encryption,omitempty"`
 	// AuxiliaryDataToIssuer, on a generate_proof sign request, carries the
 	// issuer's advertised auxiliary_data_supported.to_issuer entries
@@ -388,11 +392,27 @@ type SignSubFlowParams struct {
 }
 
 // CredentialResponseEncryption is the negotiated credential response
-// encryption of a generate_proof sign request.
+// encryption of a generate_proof sign request (WMP OpenID4x 3.1.5.1).
 type CredentialResponseEncryption struct {
 	Alg      string `json:"alg"`
 	Enc      string `json:"enc"`
 	Required bool   `json:"required"`
+	// CrvValuesSupported lists the curves the server accepts for the
+	// client's key, as JWK crv names from the key-agreement set of WMP
+	// Core 5.4a, in the server's order of preference. Absent or empty means
+	// ["P-256"] (see CrvValues), so a request that predates the member
+	// keeps its meaning.
+	CrvValuesSupported []string `json:"crv_values_supported,omitempty"`
+}
+
+// CrvValues lists the curves the server accepts for the client's
+// response-encryption key, in its order of preference (WMP OpenID4x
+// 3.1.5.1). Absent or empty means ["P-256"].
+func (c *CredentialResponseEncryption) CrvValues() []string {
+	if c == nil || len(c.CrvValuesSupported) == 0 {
+		return []string{"P-256"}
+	}
+	return c.CrvValuesSupported
 }
 
 // SelectionAction is the action params for accept_offer.
