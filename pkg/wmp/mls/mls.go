@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 )
@@ -311,8 +312,30 @@ func (p *Profile) Capabilities() []string { return []string{"mls"} }
 // does not require initialization beyond registration.
 func (p *Profile) Init(_ wmp.PeerContext) error { return nil }
 
-// HandleMethod dispatches MLS method calls to the appropriate handler method.
+// GroupDirectory answers the group questions of WMP Core 3.8.0 for the
+// sessions an MLSHandler serves: which group the session holds, and who
+// its members are. The engine behind the handler owns the truth, so the
+// profile asks it before a group-acting method runs — and a handler
+// without a directory answers the refusals itself: -31022 for a group the
+// session does not hold, and -31004 only for a processing failure of a
+// group that is known (a malformed Commit, a wrong epoch), never for a
+// missing one.
+type GroupDirectory interface {
+	// SessionGroup returns the group_id the session holds — the group a
+	// wmp.mls.group.create made, or a join joined — or "" when it holds
+	// none.
+	SessionGroup(sessionID string) string
+	// GroupMember reports whether participant is a member of the group
+	// named by group_id.
+	GroupMember(groupID, participant string) bool
+}
+
+// HandleMethod dispatches MLS method calls to the appropriate handler
+// method, after the WMP Core 3.8.0 refusals of checkMLS.
 func (p *Profile) HandleMethod(ctx context.Context, method string, params json.RawMessage) (interface{}, error) {
+	if err := p.checkMLS(ctx, method, params); err != nil {
+		return nil, err
+	}
 	switch method {
 	case MethodGroupCreate:
 		var ps GroupCreateParams
@@ -360,6 +383,74 @@ func (p *Profile) HandleMethod(ctx context.Context, method string, params json.R
 	default:
 		return nil, wmp.NewRPCError(wmp.ErrMethodNotFound, nil)
 	}
+}
+
+// checkMLS enforces the WMP Core 3.8.0 refusals for the session the
+// request names (spec #80, #83):
+//
+//   - a wmp.mls.* request in a session whose negotiated security mode does
+//     not establish MLS (neither mls nor mls-optional, Core 4.2.3) is
+//     refused with -31005 and data {"unsupported": "mls"};
+//   - in an MLS session, a method that acts on a group — everything except
+//     wmp.mls.group.create, which introduces a new group_id, and the
+//     sessions-wide message fetch — is refused with -31022 when the
+//     session holds no group, when the request names a group_id the session
+//     does not hold, or when the sender is not a member of the group (for
+//     example after its removal, Core 8.12). A request that names no
+//     group_id acts on the session's own group.
+//
+// The -32602 (bad params) and -31004 (MLS processing errors of a known
+// group) checks still apply where they did; 3.8.0 replaces neither. The
+// group questions need a handler that is also a GroupDirectory — the
+// engine owns the group state; a session the store has no record of is the
+// embedding transport's posture to refuse.
+func (p *Profile) checkMLS(ctx context.Context, method string, params json.RawMessage) error {
+	sess := wmp.SessionFromContext(ctx)
+	if sess == nil {
+		return nil
+	}
+	if !strings.HasPrefix(sess.Security.Mode, "mls") {
+		return wmp.NewRPCError(wmp.ErrCapabilityNotSupported, map[string]string{"unsupported": "mls"})
+	}
+	if method == MethodGroupCreate || method == MethodMessageFetch {
+		// group.create introduces the group the session will hold; the
+		// fetch selects its sessions by params.sessions (wmp-mls 5.4).
+		return nil
+	}
+	dir, ok := p.handler.(GroupDirectory)
+	if !ok {
+		return nil
+	}
+	group := dir.SessionGroup(sess.ID)
+	if named := groupIDOf(params); named != "" && named != group {
+		// The request names a group the session does not hold.
+		return wmp.NewRPCError(wmp.ErrGroupNotFound, nil)
+	}
+	if group == "" || !dir.GroupMember(group, senderOf(params)) {
+		return wmp.NewRPCError(wmp.ErrGroupNotFound, nil)
+	}
+	return nil
+}
+
+// groupIDOf reads an optional group_id member from raw params ("" when the
+// request names none — it acts on the session's own group, WMP Core 3.8.0).
+func groupIDOf(raw json.RawMessage) string {
+	var p struct {
+		GroupID string `json:"group_id"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return p.GroupID
+}
+
+// senderOf reads the wmp.sender of raw params.
+func senderOf(raw json.RawMessage) string {
+	var p struct {
+		WMP struct {
+			Sender string `json:"sender"`
+		} `json:"wmp"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return p.WMP.Sender
 }
 
 // Methods returns the list of MLS method names for registration convenience.

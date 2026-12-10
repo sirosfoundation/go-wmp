@@ -184,6 +184,10 @@ func GenerateNonce() (string, error) {
 
 // NewInvitation creates a new unsigned invitation. The caller must set
 // Signature after signing the payload with the sender's key.
+//
+// The sender is the inviter's participant identifier (wmp-invitation 2.1:
+// the value wmp.sender carries in subsequent messages, WMP Core 7.4) —
+// never an internal key such as a tenant and subject pair.
 func NewInvitation(provider, sender string, ttl time.Duration) (*Invitation, error) {
 	nonce, err := GenerateNonce()
 	if err != nil {

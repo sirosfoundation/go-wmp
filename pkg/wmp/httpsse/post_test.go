@@ -424,3 +424,43 @@ func TestPostRefusesCreateWithSessionID(t *testing.T) {
 		})
 	}
 }
+
+// A session-scoped POST that names no session — in neither the header nor
+// the wmp metadata — is refused with -32602 and routed nowhere, on this
+// binding too (WMP Core 3.2, transport 4.5, spec #80). The exempt kinds
+// pass: a resume names its session in params.session_id, and the
+// sessionless relay.register needs none.
+func TestPostRefusesSessionlessRequest(t *testing.T) {
+	handler := NewServerHandler(nil)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	post := func(body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := post(`{"jsonrpc":"2.0","id":"1","method":"wmp.message.deliver","params":{"wmp":{"version":"0.1"},"body":"hi"}}`)
+	defer resp.Body.Close()
+	var msg struct {
+		Error *wmp.RPCError `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Error == nil || msg.Error.Code != wmp.ErrInvalidParams {
+		t.Fatalf("refusal = %+v, want -32602", msg.Error)
+	}
+
+	// A resume names its session by params.session_id (Core 4.5.1): it is
+	// routed, not refused as sessionless.
+	resp = post(`{"jsonrpc":"2.0","id":"2","method":"wmp.session.resume","params":{"session_id":"ses-x","resumption_token":"t"}}`)
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatal("a resume naming its session in params was refused as sessionless")
+	}
+}

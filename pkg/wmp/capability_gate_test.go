@@ -79,18 +79,22 @@ func TestPeer_FlowStart_CapabilityGating(t *testing.T) {
 	_ = store.Create(&Session{ID: "s-none"})
 
 	cases := []struct {
-		name      string
-		session   string
-		flowType  string
-		wantStart bool
-		wantCap   string
+		name       string
+		session    string
+		flowType   string
+		wantStart  bool
+		wantCap    string
+		wantNotRun bool
 	}{
-		{"negotiated capability starts", "s-a", "a", true, ""},
-		{"other flow's capability not negotiated", "s-a", "b", false, "cap-b"},
-		{"no capabilities negotiated", "s-none", "a", false, "cap-a"},
-		{"unknown session fails closed", "s-missing", "a", false, "cap-a"},
-		{"no session id fails closed", "", "a", false, "cap-a"},
-		{"flow needing no capability is not gated", "s-none", "free", true, ""},
+		{"negotiated capability starts", "s-a", "a", true, "", false},
+		{"other flow's capability not negotiated", "s-a", "b", false, "cap-b", false},
+		{"no capabilities negotiated", "s-none", "a", false, "cap-a", false},
+		{"unknown session fails closed", "s-missing", "a", false, "cap-a", false},
+		// Core 3.2 (spec #80): a session-scoped request that names no
+		// session is refused with -32602 and is not run — nothing is
+		// gated, because there is nothing to gate.
+		{"no session id is not run", "", "a", false, "", true},
+		{"flow needing no capability is not gated", "s-none", "free", true, "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -100,6 +104,15 @@ func TestPeer_FlowStart_CapabilityGating(t *testing.T) {
 				t.Fatal(err)
 			}
 			msg := flowStartRPC(t, p, c.session, c.flowType)
+			if c.wantNotRun {
+				if msg.Error == nil || msg.Error.Code != ErrInvalidParams {
+					t.Fatalf("not-run: %+v, want -32602", msg.Error)
+				}
+				if len(g.started) != 0 {
+					t.Fatalf("StartFlow ran for a request that was not run: %v", g.started)
+				}
+				return
+			}
 			if c.wantStart {
 				if msg.Error != nil {
 					t.Fatalf("unexpected error %+v", msg.Error)
@@ -124,7 +137,7 @@ func TestPeer_FlowStart_UngatedHandlerUnchanged(t *testing.T) {
 	if err := p.Use(g); err != nil {
 		t.Fatal(err)
 	}
-	if msg := flowStartRPC(t, p, "", "plain"); msg.Error != nil {
+	if msg := flowStartRPC(t, p, "s", "plain"); msg.Error != nil {
 		t.Fatalf("unexpected error %+v", msg.Error)
 	}
 }
