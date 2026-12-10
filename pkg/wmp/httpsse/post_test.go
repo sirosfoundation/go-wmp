@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -377,5 +378,49 @@ func TestServerTransportPublic(t *testing.T) {
 	_, err := tr.ReadMessage(cctx)
 	if err == nil {
 		t.Fatal("expected error from canceled ReadMessage")
+	}
+}
+
+// A wmp.session.create that carries a session ID — in the Wmp-Session-Id
+// header or in the wmp metadata — is refused with -32602 and creates
+// nothing: the server assigns the ID (transport 4.3.1, wmp-invitation 5.3
+// names its join session by join_session_id only).
+func TestPostRefusesCreateWithSessionID(t *testing.T) {
+	for name, tc := range map[string]struct {
+		header bool
+		member bool
+	}{
+		"in the Wmp-Session-Id header": {header: true},
+		"in the wmp metadata":          {member: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler := NewServerHandler(nil)
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+
+			meta := `"version":"0.1"`
+			if tc.member {
+				meta = `"version":"0.1","session_id":"ses-smuggled"`
+			}
+			body := `{"jsonrpc":"2.0","id":"1","method":"wmp.session.create","params":{"wmp":{` + meta + `},"security":{"mode":"tls"}}}`
+			req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
+			if tc.header {
+				req.Header.Set("Wmp-Session-Id", "ses-smuggled")
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var msg struct {
+				Error *wmp.RPCError `json:"error"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
+				t.Fatal(err)
+			}
+			if msg.Error == nil || msg.Error.Code != wmp.ErrInvalidParams {
+				t.Fatalf("refusal = %+v, want -32602", msg.Error)
+			}
+		})
 	}
 }

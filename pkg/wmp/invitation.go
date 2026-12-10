@@ -252,69 +252,187 @@ func ParseInvitationJSON(data []byte) (*Invitation, error) {
 }
 
 // --------------------------------------------------------------------------
-// Invitation Store
+// Invitation Store — the nonce lifecycle of wmp-invitation 2.4, 5.2
 // --------------------------------------------------------------------------
 
-// InvitationStore tracks issued invitation nonces. A nonce is cleaned up
-// after its expiry (wmp-invitation §2.4): Consume removes an expired nonce
-// it is asked for, but the store keeps every other one until Cleanup runs —
-// an inviter calls Cleanup periodically (nothing else in this library does),
-// so expired nonces are not retained forever.
+// The refusal reasons of an invited create (wmp-invitation 5.2, 5.3, 5.4):
+// the data.reason of the -31002 the responder answers.
+const (
+	// InvitationReasonInvalidNonce: the nonce is unknown to the store, or
+	// the create does not match the invitation it names (5.2, 5.3).
+	InvitationReasonInvalidNonce = "invalid_invitation_nonce"
+	// InvitationReasonExpired: the nonce is past the invitation's
+	// expires_at (5.2).
+	InvitationReasonExpired = "invitation_expired"
+	// InvitationReasonConsumed: the nonce's tombstone — it was consumed by
+	// an earlier create and is kept until expires_at so the replay is
+	// told from an unknown nonce (2.4, 5.2).
+	InvitationReasonConsumed = "invitation_consumed"
+	// InvitationReasonCredentialInvalid: the invitee's inline credential
+	// is missing or failed; the create is never run anonymously (5.4).
+	InvitationReasonCredentialInvalid = "invitation_credential_invalid"
+)
+
+// invitationRefusal builds the -31002 (Not authorized) of a refused invited
+// create, carrying data.reason (wmp-invitation 5.2).
+func invitationRefusal(reason string) *RPCError {
+	return NewRPCError(ErrNotAuthorized, map[string]string{"reason": reason})
+}
+
+// The sentinel errors an InvitationStore's Reserve reports for a nonce it
+// cannot reserve. Each maps to its own -31002 reason (wmp-invitation 5.2).
+var (
+	// ErrNonceUnknown: the nonce was never issued by this inviter (or its
+	// tombstone has passed expires_at, wmp-invitation 2.4).
+	ErrNonceUnknown = errors.New("wmp: invitation nonce is unknown")
+	// ErrNonceConsumed: the nonce was consumed by an earlier create; the
+	// tombstone stays until expires_at.
+	ErrNonceConsumed = errors.New("wmp: invitation nonce is consumed")
+	// ErrNonceExpired: the nonce was issued but is past the invitation's
+	// expires_at.
+	ErrNonceExpired = errors.New("wmp: invitation nonce is expired")
+	// ErrNonceReserved: a create holds the nonce right now; concurrent
+	// creates with the same nonce let exactly one proceed (4.2 step 6).
+	ErrNonceReserved = errors.New("wmp: invitation nonce is reserved")
+)
+
+// InvitationStore tracks issued invitation nonces through the lifecycle of
+// wmp-invitation 2.4 and 5.2: issued (available), reserved by a create in
+// flight, or consumed — and a consumed nonce is a tombstone kept until the
+// invitation's expires_at, never deleted on consumption, so a replay is
+// told from an unknown nonce.
+//
+// The store's duties, in the order a create meets them (4.2 step 6):
+//
+//   - Reserve is the atomic gate: exactly one concurrent create with a nonce
+//     proceeds. It reports the nonce's state as a sentinel error
+//     (ErrNonceUnknown, ErrNonceExpired, ErrNonceConsumed,
+//     ErrNonceReserved) or a store failure as any other error — a failure
+//     the responder cannot classify answers -32603 and the nonce stays as
+//     it was (5.2, store failure).
+//   - Consume is the spend: success (5.2 rule 1), or a refusal that rests
+//     on the request or the invitee (rule 2). It tombstones the nonce; an
+//     error means the consume may or may not have been recorded, and the
+//     nonce must then never become valid again — the responder answers
+//     -32603 and the invitation has to be reissued. A shared or replicated
+//     store records the consume durably before the responder sends the
+//     result that activates the session (5.2, store failure).
+//   - Release returns a reservation to available (rule 3: the refusal
+//     rests on the responder). It never un-consumes and never resurrects
+//     an expired nonce.
+//   - Cleanup drops expired nonces and expired tombstones (2.4); the
+//     embedder calls it periodically, from the same ticker that sweeps its
+//     sessions.
 type InvitationStore interface {
-	// Put stores a nonce with its expiry. Returns error if the nonce already exists.
+	// Put stores a newly issued nonce with its invitation. It fails when
+	// the nonce exists in any state: a tombstone keeps the name taken until
+	// it expires (2.4).
 	Put(nonce string, inv *Invitation) error
-	// Consume atomically removes a nonce and returns the invitation.
-	// Returns (nil, false) if the nonce is not found or expired.
-	Consume(nonce string) (*Invitation, bool)
-	// Cleanup removes expired nonces and returns the count removed.
+	// Reserve atomically holds the nonce for one create in flight (4.2
+	// step 6) and returns the invitation it was issued with.
+	Reserve(nonce string) (*Invitation, error)
+	// Consume tombstones the nonce (2.4, 5.2 rules 1 and 2). See the
+	// interface comment for the failure contract.
+	Consume(nonce string) error
+	// Release returns a reserved nonce to available (5.2 rule 3).
+	Release(nonce string)
+	// Cleanup removes expired nonces and expired tombstones, returning the
+	// count removed (2.4).
 	Cleanup() (int, error)
 }
 
-// MemoryInvitationStore is a thread-safe in-memory InvitationStore. Its
-// expired nonces stay until Consume happens to touch them or Cleanup runs,
-// so an embedder that hands nonces out sweeps it periodically — for example
-// from the same ticker that sweeps its sessions.
+// memoryNonceEntry is one nonce's record: the invitation, its reservation,
+// and its tombstone.
+type memoryNonceEntry struct {
+	inv      *Invitation
+	reserved bool
+	consumed bool // the tombstone of 2.4: kept until expires_at
+}
+
+// MemoryInvitationStore is a thread-safe in-memory InvitationStore. A
+// consumed nonce stays as a tombstone until the invitation's expires_at has
+// passed (wmp-invitation 2.4): Consume never deletes it, Reserve reports
+// ErrNonceConsumed for it, and Cleanup drops it once expired — after which
+// a request naming it is answered as an unknown nonce.
 type MemoryInvitationStore struct {
 	mu     sync.Mutex
-	nonces map[string]*Invitation
+	nonces map[string]*memoryNonceEntry
 }
 
 // NewMemoryInvitationStore creates a new in-memory invitation store.
 func NewMemoryInvitationStore() *MemoryInvitationStore {
-	return &MemoryInvitationStore{nonces: make(map[string]*Invitation)}
+	return &MemoryInvitationStore{nonces: make(map[string]*memoryNonceEntry)}
 }
 
 func (s *MemoryInvitationStore) Put(nonce string, inv *Invitation) error {
+	if nonce == "" {
+		return errors.New("wmp: invitation nonce is empty")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.nonces[nonce]; exists {
-		return fmt.Errorf("nonce %q already exists", nonce)
+	if e, exists := s.nonces[nonce]; exists {
+		if e.consumed && e.inv.IsExpired() {
+			// The one state that may be re-issued: the tombstone expired
+			// (2.4) and nothing else holds the name.
+			delete(s.nonces, nonce)
+		} else {
+			return fmt.Errorf("nonce %q already exists", nonce)
+		}
 	}
-	s.nonces[nonce] = inv
+	s.nonces[nonce] = &memoryNonceEntry{inv: inv}
 	return nil
 }
 
-func (s *MemoryInvitationStore) Consume(nonce string) (*Invitation, bool) {
+func (s *MemoryInvitationStore) Reserve(nonce string) (*Invitation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	inv, ok := s.nonces[nonce]
+	e, ok := s.nonces[nonce]
 	if !ok {
-		return nil, false
+		return nil, ErrNonceUnknown
 	}
-	if inv.IsExpired() {
+	switch {
+	case e.consumed:
+		return nil, ErrNonceConsumed
+	case e.inv.IsExpired():
+		// A nonce that was never consumed is cleaned up at expiry (2.4).
 		delete(s.nonces, nonce)
-		return nil, false
+		return nil, ErrNonceExpired
+	case e.reserved:
+		return nil, ErrNonceReserved
 	}
-	delete(s.nonces, nonce)
-	return inv, true
+	e.reserved = true
+	return e.inv, nil
+}
+
+func (s *MemoryInvitationStore) Consume(nonce string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.nonces[nonce]
+	if !ok || e.consumed || !e.reserved {
+		return ErrNonceUnknown
+	}
+	// The tombstone (2.4): consumed, not deleted; the record leaves with
+	// Cleanup once expires_at has passed.
+	e.consumed, e.reserved = true, false
+	return nil
+}
+
+func (s *MemoryInvitationStore) Release(nonce string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.nonces[nonce]; ok && e.reserved {
+		e.reserved = false
+	}
 }
 
 func (s *MemoryInvitationStore) Cleanup() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	count := 0
-	for nonce, inv := range s.nonces {
-		if inv.IsExpired() {
+	for nonce, e := range s.nonces {
+		if e.inv.IsExpired() {
+			// Expired never-consumed nonces and expired tombstones both go
+			// (2.4); a reservation on an expired nonce is dropped with it.
 			delete(s.nonces, nonce)
 			count++
 		}
@@ -323,32 +441,107 @@ func (s *MemoryInvitationStore) Cleanup() (int, error) {
 }
 
 // --------------------------------------------------------------------------
-// Nonce validation helper
+// Nonce validation — the invited create of wmp-invitation 4.2 step 6, 5.2
 // --------------------------------------------------------------------------
 
-// ValidateInvitationNonce checks the invitation_nonce from a
-// wmp.session.create request. Returns the original invitation on success,
-// or a JSON-RPC-style error code and message on failure.
-// If verifier is non-nil, the invitation's signature is verified before it is
-// accepted; a failed verification is treated the same as an invalid nonce.
-// Validation consumes the nonce it names and touches no other, so the rest
-// stay until the store's Cleanup runs — the embedder's periodic duty (see
-// InvitationStore).
-func ValidateInvitationNonce(ctx context.Context, store InvitationStore, nonce string, verifier InvitationVerifier) (*Invitation, int, string) {
+// NonceReservation settles the nonce of one invited create
+// (wmp-invitation 5.2). StartInvitationCreate hands it out reserved; the
+// create settles it exactly once, by the rules of 5.2:
+//
+//   - Consume is the spend (rules 1 and 2): the create succeeded, or it was
+//     refused for a reason that rests on the request or the invitee. A
+//     nil return tombstones the nonce. A non-nil return means the consume
+//     may or may not have been recorded: the nonce must never become valid
+//     again — answer -32603 (Internal error) and reissue the invitation.
+//   - Release is rule 3: the create was refused for a reason that rests on
+//     the responder (the join session or group is not live, the store or a
+//     dependency is unavailable, the request is rate limited), and the
+//     nonce stays valid until expires_at.
+//
+// After Consume has been called (successfully or not), Release is a no-op:
+// a consumed nonce never becomes valid again (5.2, store failure).
+type NonceReservation struct {
+	store InvitationStore
+	nonce string
+	done  bool // settled once: never released after a consume
+}
+
+// Consume tombstones the nonce (wmp-invitation 2.4, 5.2 rules 1 and 2).
+// The reservation settles exactly once: a second Consume is a no-op that
+// reports the first settlement's outcome. See NonceReservation for the
+// failure contract.
+func (r *NonceReservation) Consume() error {
+	if r == nil || r.done {
+		return nil
+	}
+	r.done = true
+	return r.store.Consume(r.nonce)
+}
+
+// Release returns the nonce to valid (wmp-invitation 5.2 rule 3). It is a
+// no-op once the reservation has settled.
+func (r *NonceReservation) Release() {
+	if r == nil || r.done {
+		return
+	}
+	r.done = true
+	r.store.Release(r.nonce)
+}
+
+// StartInvitationCreate validates the invitation_nonce of a
+// wmp.session.create the way wmp-invitation 4.2 step 6 and 5.2 order it:
+// the store is consulted first, so a replaying or unknown nonce is refused
+// by its own state; the nonce is then reserved atomically — concurrent
+// creates with the same nonce let exactly one proceed — and the returned
+// NonceReservation is the settle the create owes.
+//
+// The refusals, each -31002 with its data.reason (5.2): unknown nonce →
+// invalid_invitation_nonce; expired → invitation_expired; a consumed
+// tombstone → invitation_consumed; a nonce held by a concurrent create →
+// invalid_invitation_nonce (it is not available to this create; retry). A
+// store failure the store cannot classify is -32603: the nonce stays as it
+// was.
+//
+// When verifier is non-nil the stored invitation's signature is verified
+// while the nonce is only reserved; a failed verification consumes the
+// nonce (rule 2) and refuses with invalid_invitation_nonce.
+func StartInvitationCreate(ctx context.Context, store InvitationStore, nonce string, verifier InvitationVerifier) (*Invitation, *NonceReservation, *RPCError) {
 	if nonce == "" {
-		return nil, ErrNotAuthorized, "missing invitation_nonce"
+		return nil, nil, invitationRefusal(InvitationReasonInvalidNonce)
 	}
-	inv, ok := store.Consume(nonce)
-	if !ok {
-		return nil, ErrNotAuthorized, "invalid_invitation_nonce"
+	inv, err := store.Reserve(nonce)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrNonceUnknown):
+			return nil, nil, invitationRefusal(InvitationReasonInvalidNonce)
+		case errors.Is(err, ErrNonceConsumed):
+			return nil, nil, invitationRefusal(InvitationReasonConsumed)
+		case errors.Is(err, ErrNonceExpired):
+			return nil, nil, invitationRefusal(InvitationReasonExpired)
+		case errors.Is(err, ErrNonceReserved):
+			return nil, nil, invitationRefusal(InvitationReasonInvalidNonce)
+		default:
+			// The store failed in a way it could not classify: the nonce
+			// stays as it was (5.2, store failure) and the create does not
+			// proceed on a nonce whose state is unknown.
+			return nil, nil, NewRPCError(ErrInternalError, nil)
+		}
 	}
+	r := &NonceReservation{store: store, nonce: nonce}
 	if inv.IsExpired() {
-		return nil, ErrNotAuthorized, "invitation expired"
+		// The store's own expiry check missed it (a store that does not
+		// look at expires_at on Reserve); the refusal is 5.2's expired
+		// case, and the nonce is spent — it is past its life in any case.
+		_ = r.Consume()
+		return nil, nil, invitationRefusal(InvitationReasonExpired)
 	}
 	if verifier != nil {
 		if err := verifier.VerifyInvitation(ctx, inv); err != nil {
-			return nil, ErrNotAuthorized, "invitation signature verification failed"
+			// The invitation the nonce names does not verify: a refusal
+			// that rests on the request, so the nonce is spent (rule 2).
+			_ = r.Consume()
+			return nil, nil, invitationRefusal(InvitationReasonInvalidNonce)
 		}
 	}
-	return inv, 0, ""
+	return inv, r, nil
 }

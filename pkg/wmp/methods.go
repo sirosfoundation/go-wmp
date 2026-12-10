@@ -36,6 +36,14 @@ type SessionCreateParams struct {
 	TTL                 int          `json:"ttl,omitempty"`
 	Auth                *AuthObject  `json:"auth,omitempty"`
 	InvitationNonce     string       `json:"invitation_nonce,omitempty"`
+	// JoinSessionID names the session a join create joins
+	// (wmp-invitation 5.3). A wmp.session.create carries no session id of
+	// its own (wmp-transport 4.3.1): the join is named here, never in the
+	// wmp object's session_id or the Wmp-Session-Id header, and the
+	// responder uses the session stored with the invitation — a
+	// join_session_id that differs from it is refused with -31002 and
+	// data.reason invalid_invitation_nonce, spending the nonce.
+	JoinSessionID string `json:"join_session_id,omitempty"`
 	// Nonce is the optional mutual-authentication nonce the responder signs
 	// in its auth in the session create result (WMP Core 4.4.5).
 	Nonce string `json:"nonce,omitempty"`
