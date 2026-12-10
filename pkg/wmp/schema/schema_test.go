@@ -381,3 +381,37 @@ func TestValidateResolveResponseVCTM(t *testing.T) {
 		}
 	}
 }
+
+// The embedded match-result.json backs ValidateMatchResult: the closed set
+// of a match flow's result — satisfiable, satisfiable_query_ids and code
+// only, code exactly when satisfiable is false (WMP OpenID4x 3.3.2, 3.3.3,
+// spec #30). The caller selects it by the flow type it recorded for the
+// flow_id, never by the result's members.
+func TestValidateMatchResultSchema(t *testing.T) {
+	v, err := NewValidator()
+	if err != nil {
+		t.Fatalf("NewValidator() error: %v", err)
+	}
+	for _, ok := range []string{
+		`{"satisfiable":true}`,
+		`{"satisfiable":true,"satisfiable_query_ids":["q1","q2"]}`,
+		`{"satisfiable":false,"code":"no_match"}`,
+	} {
+		if err := v.ValidateMatchResult([]byte(ok)); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`{}`,                                     // a match result cannot omit satisfiable
+		`{"satisfiable":"yes"}`,                  // not a boolean
+		`{"satisfiable":true,"code":"no_match"}`, // code exactly when satisfiable is false
+		`{"satisfiable":false}`,                  // ...and never without it
+		`{"satisfiable":true,"credentials":[]}`,  // nothing but the closed set can ride along
+		`{"satisfiable":true,"text":"hi"}`,
+		`{"satisfiable":true,"satisfiable_query_ids":["q1","q1"]}`,
+	} {
+		if err := v.ValidateMatchResult([]byte(bad)); err == nil {
+			t.Errorf("%s must be refused", bad)
+		}
+	}
+}

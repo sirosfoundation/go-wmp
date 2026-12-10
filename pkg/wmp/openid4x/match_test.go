@@ -458,3 +458,17 @@ func TestMatchSelectSignRoundTrip(t *testing.T) {
 		t.Errorf("credentials_to_include = %s, want none (spec #102 removed it)", sent["credentials_to_include"])
 	}
 }
+
+// The closed set is chosen by the flow type recorded for the flow_id,
+// never by the presence of satisfiable (WMP OpenID4x 3.3.2, spec #30): a
+// match result that omits satisfiable is refused as one, and a completion
+// result of another flow type that carries a stray satisfiable is an
+// unknown member (Core 9.5), not a match result.
+func TestMatchClosedSetChosenByFlowTypeNotByMembers(t *testing.T) {
+	if err := ValidateMatchResult(json.RawMessage(`{"credentials":[{}]}`), nil); err == nil {
+		t.Error("a match result without satisfiable must be refused")
+	}
+	if err := ValidateCompletionResult(json.RawMessage(`{"credentials":[{"format":"jwt"}],"satisfiable":true}`)); err != nil {
+		t.Errorf("a completion with a stray satisfiable member: %v", err)
+	}
+}

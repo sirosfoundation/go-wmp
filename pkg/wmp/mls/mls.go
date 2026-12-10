@@ -8,6 +8,7 @@ package mls
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 
@@ -154,9 +155,35 @@ type KeyPackagesResponse struct {
 // and single-use: the caller MUST pass a fresh, previously-unpublished
 // package per request — MLS KeyPackages are single-use (RFC 9420 5.3), and a
 // package consumed by one group creation or add MUST NOT be handed out again.
+//
+// Each entry's id is computed from its key_package — it is the KeyPackageRef
+// (RFC 9420 5.2), base64url without padding (WMP MLS 2.3, spec #63) — so a
+// caller that passes no id gets the right one, and a caller that passes one
+// that differs from the KeyPackageRef is refused: a list whose ids do not
+// name its packages is invalid to every recipient (WMP MLS 2.3).
 func NewKeyPackagesResolveResult(sessionID, uri string, keyPackages []KeyPackage) (*wmp.ResolveResult, error) {
 	if len(keyPackages) == 0 {
 		return nil, fmt.Errorf("mls: no key packages to resolve for %q", uri)
+	}
+	for i := range keyPackages {
+		kp := &keyPackages[i]
+		if kp.KeyPackage == "" {
+			return nil, fmt.Errorf("mls: KeyPackage %d of %q has no key_package", i, uri)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(kp.KeyPackage)
+		if err != nil {
+			if raw, err = base64.URLEncoding.DecodeString(kp.KeyPackage); err != nil {
+				return nil, fmt.Errorf("mls: KeyPackage %d of %q has an undecodable key_package", i, uri)
+			}
+		}
+		ref, err := KeyPackageRef(raw)
+		if err != nil {
+			return nil, fmt.Errorf("mls: KeyPackage %d of %q: %w", i, uri, err)
+		}
+		if kp.ID != "" && kp.ID != ref {
+			return nil, fmt.Errorf("mls: KeyPackage %d of %q has id %q, want its KeyPackageRef %q", i, uri, kp.ID, ref)
+		}
+		kp.ID = ref
 	}
 	metadata, err := json.Marshal(KeyPackagesResponse{KeyPackages: keyPackages})
 	if err != nil {

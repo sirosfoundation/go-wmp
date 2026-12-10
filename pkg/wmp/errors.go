@@ -1,6 +1,23 @@
 package wmp
 
-// WMP error codes as defined in the specification.
+// The WMP error-code range is -31000 to -31099, for the base protocol and
+// the `wmp` profile alike (WMP Core 3.8; a profile such as the EBW profile
+// registers its own range above it, -31100 up). -31021 is reserved: it is
+// assigned to no meaning, and an implementation MUST NOT use it for another
+// meaning.
+const (
+	// ErrCodeMin is the lowest code of the WMP error range (WMP Core 3.8).
+	ErrCodeMin = -31099
+	// ErrCodeMax is the highest code of the WMP error range (WMP Core 3.8).
+	ErrCodeMax = -31000
+	// ReservedErrorCode is -31021: reserved, assigned to no meaning (WMP
+	// Core 3.8). It is a marker for the reservation, not an error to
+	// return: no code path may answer with it, and ErrorMessage deliberately
+	// has no entry for it.
+	ReservedErrorCode = -31021
+)
+
+// WMP error codes as defined in the specification (WMP Core 3.8).
 const (
 	ErrSessionNotFound            = -31000
 	ErrSessionExpired             = -31001

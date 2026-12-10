@@ -23,9 +23,12 @@ type OrchestratorMessageOptions struct {
 // WithOrchestratorMessages makes the Peer behave as a tls-mode orchestrator
 // (a party that runs flows and relays nothing) for inbound wmp.message.*:
 //
-//   - wmp.message.deliver sent as a Request is answered with -31008
-//     (Participant not found): there is no participant to deliver to here. A
-//     deliver Notification has no response and is only logged and observed.
+//   - wmp.message.deliver sent as a Request is answered with the refusal of
+//     WMP Core 5.1: -31005 (Capability not supported) with data
+//     {"unsupported": "messaging"} when the session did not negotiate
+//     messaging (Section 3.8.1, 10.3), and -31008 (Participant not found)
+//     when the session negotiated messaging and has no recipient. A deliver
+//     Notification has no response and is only logged and observed.
 //   - wmp.message.ack and wmp.message.status are logged and observed, never
 //     routed to the Handler.
 //
@@ -51,7 +54,21 @@ func (p *Peer) interceptMessage(ctx context.Context, method string) (handled boo
 		o.ObserveInboundMessage(ctx, method, refused)
 	}
 	if refused {
-		return true, NewRPCError(ErrParticipantNotFound, nil)
+		return true, p.orchestratorDeliverRefusal(ctx)
 	}
 	return true, nil
+}
+
+// orchestratorDeliverRefusal is the error a flow-orchestrating responder
+// answers a wmp.message.deliver Request with: it has no participant to
+// deliver to (WMP Core 5.1). The session's negotiated capabilities pick the
+// code (spec #29): -31005 {"unsupported": "messaging"} when the session did
+// not negotiate messaging, -31008 when it did and no recipient is there. The
+// session comes from the Peer's store (WithSessionStore); a session the
+// store has no record of negotiated nothing.
+func (p *Peer) orchestratorDeliverRefusal(ctx context.Context) *RPCError {
+	if sess := SessionFromContext(ctx); sess != nil && sess.HasCapability("messaging") {
+		return NewRPCError(ErrParticipantNotFound, nil)
+	}
+	return NewUnsupportedError("messaging", nil)
 }

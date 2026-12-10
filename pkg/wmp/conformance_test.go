@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/sirosfoundation/go-wmp/pkg/wmp"
 	"github.com/sirosfoundation/go-wmp/pkg/wmp/openid4x"
 )
@@ -77,6 +78,73 @@ func vectorsDir() string {
 
 	// Return first candidate (will trigger skip in loadVectors)
 	return candidates[0]
+}
+
+// specDir is the root of the live spec checkout the vectors come from (the
+// directory that holds schema/ next to vectors/).
+func specDir() string {
+	return filepath.Dir(vectorsDir())
+}
+
+// liveMatchResultSchema compiles the live spec checkout's
+// schema/methods/match-result.json. Nil when no checkout is present: the
+// code validator (openid4x.ValidateMatchResult) and the embedded copy in
+// the schema package still run.
+func liveMatchResultSchema(t *testing.T) *jsonschema.Schema {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(specDir(), "schema", "methods", "match-result.json"))
+	if err != nil {
+		return nil
+	}
+	var doc any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("parse live match-result.json: %v", err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("match-result.json", doc); err != nil {
+		t.Fatalf("load live match-result.json: %v", err)
+	}
+	s, err := c.Compile("match-result.json")
+	if err != nil {
+		t.Fatalf("compile live match-result.json: %v", err)
+	}
+	return s
+}
+
+// validateAgainstLiveMatchResultSchema checks one match result against the
+// live spec's match-result.json, or reports nil when no checkout is
+// present.
+func validateAgainstLiveMatchResultSchema(t *testing.T, result json.RawMessage) error {
+	s := liveMatchResultSchema(t)
+	if s == nil {
+		return nil
+	}
+	var value any
+	if err := json.Unmarshal(result, &value); err != nil {
+		return fmt.Errorf("match result is not JSON: %w", err)
+	}
+	if err := s.Validate(value); err != nil {
+		return fmt.Errorf("match result violates match-result.json: %w", err)
+	}
+	return nil
+}
+
+// The embedded copy of match-result.json (pkg/wmp/schema) is the live spec
+// checkout's file, byte for byte: the closed set this library validates is
+// the one the spec ships (spec #30).
+func TestEmbeddedMatchResultSchemaMatchesSpec(t *testing.T) {
+	live, err := os.ReadFile(filepath.Join(specDir(), "schema", "methods", "match-result.json"))
+	if err != nil {
+		t.Skipf("spec checkout not available (%s); checkout leifj/wmp as sibling", err)
+	}
+	_, file, _, _ := runtime.Caller(0)
+	embedded, err := os.ReadFile(filepath.Join(filepath.Dir(file), "schema", "methods", "match-result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(live), bytes.TrimSpace(embedded)) {
+		t.Error("the embedded match-result.json differs from the live spec's; re-sync pkg/wmp/schema/methods/match-result.json")
+	}
 }
 
 func loadVectors(t *testing.T, filename string) []TestVector {
@@ -311,6 +379,12 @@ func assertFlowMessage(t *testing.T, raw json.RawMessage, v TestVector, id strin
 			// A match result is validated as one (Section 3.3.2), selected
 			// by the flow type recorded at the start, never by its members.
 			violation = openid4x.ValidateMatchResult(p.Result, seen.queryIDs(fid.FlowID, p.Result))
+			if violation == nil {
+				// ...and against the spec's own schema, match-result.json
+				// (spec #30): the closed set of satisfiable,
+				// satisfiable_query_ids and code.
+				violation = validateAgainstLiveMatchResultSchema(t, p.Result)
+			}
 		} else {
 			violation = openid4x.ValidateCompletionResult(p.Result)
 		}
@@ -421,6 +495,25 @@ func checkSignParamsRoundTrip(params json.RawMessage) error {
 		if _, ok := in[k]; ok {
 			if _, kept := out[k]; !kept {
 				return fmt.Errorf("sign params member %q is dropped by SignSubFlowParams", k)
+			}
+		}
+	}
+	// The typed credential_response_encryption must not lose sub-members
+	// either (OpenID4x 3.1.5.1, spec #32): alg, enc, required and
+	// crv_values_supported all survive a decode/re-encode.
+	if cre, ok := in["credential_response_encryption"]; ok {
+		var subIn map[string]json.RawMessage
+		if json.Unmarshal(cre, &subIn) != nil {
+			return nil // not an object: -32602's business, not this check's
+		}
+		outCRE, kept := out["credential_response_encryption"]
+		var subOut map[string]json.RawMessage
+		if !kept || json.Unmarshal(outCRE, &subOut) != nil {
+			return fmt.Errorf("credential_response_encryption is dropped by SignSubFlowParams")
+		}
+		for k := range subIn {
+			if _, kept := subOut[k]; !kept {
+				return fmt.Errorf("credential_response_encryption member %q is dropped by SignSubFlowParams", k)
 			}
 		}
 	}
