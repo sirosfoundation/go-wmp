@@ -1,5 +1,10 @@
 package wmp
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // Evidence event type constants — ETSI EN 319 522 (QERDS) alignment.
 const (
 	// Submission events
@@ -131,4 +136,140 @@ type EvidenceNotifyParams struct {
 	ExternalErdsObj             *ExternalErds          `json:"external_erds,omitempty"`
 	TransactionLog              string                 `json:"transaction_log,omitempty"`
 	Extensions                  map[string]interface{} `json:"extensions,omitempty"`
+	// GeneratorRecord carries the proof of evidence another relay
+	// generated (WMP Evidence 5.1): the generator's own
+	// wmp.evidence.notify params, exactly as the generator signed them —
+	// its wmp object with its signature, timestamp_token and x5c, and its
+	// evidence payload, byte-for-byte JCS-identical so its section 4.4
+	// signature verifies. The forwarding relay signs its OWN notification
+	// with its OWN key (wmp.sender is that relay) and MUST NOT put the
+	// generator's signature or timestamp_token on it.
+	GeneratorRecord json.RawMessage `json:"generator_record,omitempty"`
+	// EvidenceRef names the generator's record in its evidence repository
+	// instead of, or next to, an embedded GeneratorRecord (WMP Evidence
+	// 5.1, section 6).
+	EvidenceRef *EvidenceRepositoryRef `json:"evidence_ref,omitempty"`
+}
+
+// EvidenceRepositoryRef names a generator's signed record in a repository
+// (WMP Evidence 5.1, section 6): the repository's HTTPS URL and the
+// evidence identifier in it. A recipient that has no generator_record
+// retrieves the record from the repository — only from one authorized for
+// that generator, with the address and redirect restrictions of WMP Core
+// 5.8.1 (no loopback, private or link-local addresses, no redirect to
+// another host).
+type EvidenceRepositoryRef struct {
+	Repository string `json:"repository"`
+	EvidenceID string `json:"evidence_id"`
+}
+
+// The rules a relay follows when it passes on a notification of an event
+// another relay generated (WMP Evidence 5.1): it sends its own
+// wmp.evidence.notify, signed with its own key (wmp.sender is that relay);
+// evidence_issuer names the generator; the generator's signed record rides
+// along as generator_record (or is named by evidence_ref), never
+// re-signed, never altered. A relay MUST NOT put the generator's signature
+// or timestamp_token on a notification it signs itself, and MUST NOT pass
+// on native evidence of another protocol (an AS4 receipt) as though the
+// other party had generated a WMP notification: it records it as evidence
+// its own relay observed, with the receipt as the evidence.
+
+// ValidateGeneratorRecord binds a forwarded notification's claims to the
+// generator's signed record (WMP Evidence 5.1): the signer of the record
+// must be the party evidence_issuer.id names, and every claim the outer
+// notification attributes to the generator — the event type, the message
+// identifiers, the recipient and sender fields, the content hash, the
+// event time — must equal the corresponding member of the signed record.
+// A claim the record does not support is not generator-proven; a record
+// that does not match is not generator proof.
+//
+// outer is the forwarding relay's notification params; record is the
+// generator's own notification params, exactly as the generator signed
+// them (GeneratorRecord); signerOf resolves the record's section 4.4
+// signature to the identity that signed it. A recipient that gets neither
+// a generator_record nor an evidence_ref treats the generator's evidence
+// as not proven, and its own relay's notification as evidence of what
+// that relay observed.
+func ValidateGeneratorRecord(outer, record json.RawMessage, signerOf func(record json.RawMessage) (string, error)) error {
+	var o struct {
+		Params struct {
+			EventType  string `json:"event_type"`
+			MessageID  string `json:"message_id"`
+			SessionID  string `json:"session_id"`
+			Sender     string `json:"sender"`
+			Recipient  string `json:"recipient"`
+			Timestamp  string `json:"timestamp"`
+			EvidenceID string `json:"evidence_id"`
+			Issuer     struct {
+				ID string `json:"id"`
+			} `json:"evidence_issuer"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(outer, &o); err != nil {
+		return fmt.Errorf("wmp: the notification is not params: %w", err)
+	}
+	var rec struct {
+		WMP    Metadata `json:"wmp"`
+		Params struct {
+			EventType  string `json:"event_type"`
+			MessageID  string `json:"message_id"`
+			SessionID  string `json:"session_id"`
+			Sender     string `json:"sender"`
+			Recipient  string `json:"recipient"`
+			Timestamp  string `json:"timestamp"`
+			EvidenceID string `json:"evidence_id"`
+		} `json:"params"`
+	}
+	// The record is the generator's whole notification params; its claims
+	// sit at its top level. Read both shapes.
+	var topLevel struct {
+		EventType  string   `json:"event_type"`
+		MessageID  string   `json:"message_id"`
+		SessionID  string   `json:"session_id"`
+		Sender     string   `json:"sender"`
+		Recipient  string   `json:"recipient"`
+		Timestamp  string   `json:"timestamp"`
+		EvidenceID string   `json:"evidence_id"`
+		WMP        Metadata `json:"wmp"`
+	}
+	if err := json.Unmarshal(record, &topLevel); err != nil {
+		return fmt.Errorf("wmp: the generator record does not parse: %w", err)
+	}
+	rec.Params.EventType = topLevel.EventType
+	rec.Params.MessageID = topLevel.MessageID
+	rec.Params.SessionID = topLevel.SessionID
+	rec.Params.Sender = topLevel.Sender
+	rec.Params.Recipient = topLevel.Recipient
+	rec.Params.Timestamp = topLevel.Timestamp
+	rec.Params.EvidenceID = topLevel.EvidenceID
+	rec.WMP = topLevel.WMP
+
+	// The signer of the record is the party evidence_issuer.id names
+	// (5.1). A record with no signature is not generator proof.
+	if rec.WMP.Signature == "" {
+		return fmt.Errorf("wmp: the generator record carries no signature")
+	}
+	signer, err := signerOf(record)
+	if err != nil {
+		return fmt.Errorf("wmp: the generator record's signature: %w", err)
+	}
+	if o.Params.Issuer.ID == "" || signer != o.Params.Issuer.ID {
+		return fmt.Errorf("wmp: the record's signer %q is not the issuer the notification names %q", signer, o.Params.Issuer.ID)
+	}
+	// Every claim the outer attributes to the generator must equal the
+	// record's member (5.1).
+	for _, claim := range [][3]string{
+		{"event_type", o.Params.EventType, rec.Params.EventType},
+		{"message_id", o.Params.MessageID, rec.Params.MessageID},
+		{"session_id", o.Params.SessionID, rec.Params.SessionID},
+		{"sender", o.Params.Sender, rec.Params.Sender},
+		{"recipient", o.Params.Recipient, rec.Params.Recipient},
+		{"timestamp", o.Params.Timestamp, rec.Params.Timestamp},
+	} {
+		name, outer, inner := claim[0], claim[1], claim[2]
+		if outer != "" && outer != inner {
+			return fmt.Errorf("wmp: the notification's %s (%q) is not the generator record's (%q)", name, outer, inner)
+		}
+	}
+	return nil
 }
