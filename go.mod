@@ -5,8 +5,8 @@ go 1.27.5
 require (
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
-	github.com/sirosfoundation/go-cryptoutil v0.9.0
-	github.com/sirosfoundation/go-cryptoutil/ed448 v0.9.0
+	github.com/sirosfoundation/go-cryptoutil v0.9.1
+	github.com/sirosfoundation/go-cryptoutil/ed448 v0.9.1
 )
 
 require (
