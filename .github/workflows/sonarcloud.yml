@@ -35,7 +35,7 @@ jobs:
         run: GOWORK=off go test ./... -coverprofile=coverage.out
 
       - name: SonarCloud Scan
-        uses: SonarSource/sonarqube-scan-action@v8
+        uses: SonarSource/sonarqube-scan-action@v9
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
